@@ -11,6 +11,7 @@ import io
 import json
 import hashlib
 import subprocess
+import threading
 from datetime import date, datetime
 
 try:
@@ -53,6 +54,7 @@ from brand_assignments import load_assignments as load_brands, save_assignments 
 from bank_slip import (parse_payment_report, match_slip_to_expenses,
                        _exp_serial as _slip_exp_serial, _date_distance as _slip_date_dist)
 import activity_log
+import queue_history
 import paid_pending
 import queue_plan
 import rejected
@@ -816,11 +818,19 @@ class QueuePlanDialog(QDialog):
     """
 
     def __init__(self, candidates, daily_limit, assignments=None, parent=None,
-                 preset_days=None, preset_dates=None, history_edit_time=None):
+                 preset_days=None, preset_dates=None, history_edit_time=None,
+                 history_record=None):
         super().__init__(parent)
         self.setWindowTitle("📋 ตารางคิวจ่าย (หลายวัน)")
         # ถ้าตั้งค่านี้ = โหมด 'แก้ไขประวัติ' → บันทึกทับอันเดิม ไม่สร้างประวัติใหม่/ไม่ทับคิวปัจจุบัน
         self._history_edit_time = history_edit_time
+        if history_edit_time and history_record is None:
+            history_record = {"mine": True, "local_time": history_edit_time,
+                              "key": queue_history._key(history_edit_time, activity_log.current_user(),
+                                                        queue_history.this_machine())}
+        self._history_record = history_record
+        # ประวัติจากเครื่องอื่น = ดูได้ ใช้เป็นคิวปัจจุบันได้ แต่แก้ไม่ได้
+        self._history_readonly = bool(history_edit_time) and not history_record.get("mine")
         self.resize(940, 640)
         # ให้ย่อหน้าต่าง (minimize) ได้ — requirement ข้อ 5
         self.setWindowFlags(self.windowFlags()
@@ -866,7 +876,10 @@ class QueuePlanDialog(QDialog):
             self.history_bar = QWidget()
             hb = QHBoxLayout(self.history_bar)
             hb.setContentsMargins(0, 0, 0, 0)
-            warn = QLabel("⚠️ นี่คือ 'ประวัติ' ไม่ใช่คิวปัจจุบัน — บันทึกที่นี่ Export จะไม่เปลี่ยน")
+            warn = QLabel(
+                f"⚠️ ประวัติจากเครื่อง {self._history_record.get('machine') or 'อื่น'} — ดูได้ แต่แก้ประวัติไม่ได้"
+                if self._history_readonly else
+                "⚠️ นี่คือ 'ประวัติ' ไม่ใช่คิวปัจจุบัน — บันทึกที่นี่ Export จะไม่เปลี่ยน")
             warn.setStyleSheet(
                 "color:#92400e;background:#fef3c7;border:1px solid #f59e0b;border-radius:4px;"
                 "padding:6px 10px;font-size:13px;font-weight:700;")
@@ -1139,6 +1152,7 @@ class QueuePlanDialog(QDialog):
                 QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
             return
         self._history_edit_time = None
+        self._history_readonly = False
         self._days = [g for g, _ in kept]
         # วันที่ที่ผ่านมาแล้วไม่เอามาใช้ — ให้นับใหม่จากวันนี้
         self._day_dates_override = {i: d.isoformat() for i, (_g, d) in enumerate(kept) if d >= today}
@@ -2401,11 +2415,8 @@ class QueuePlanDialog(QDialog):
 
         # โหมดแก้ไขประวัติ → อัปเดต 'อันเดิม' ไม่สร้างใหม่ + ไม่ทับคิวปัจจุบัน
         if getattr(self, "_history_edit_time", None):
-            ok = activity_log.update_queue_log(self._history_edit_time,
-                                               f"แก้ไขคิว {n_days} วัน {len(items)} รายการ",
-                                               items=items)
-            if not ok:   # หาอันเดิมไม่เจอ (ถูกลบ) → ค่อยสร้างใหม่
-                activity_log.log_queue(detail, items=items)
+            queue_history.update(self._history_record,
+                                 f"แก้ไขคิว {n_days} วัน {len(items)} รายการ", items)
             self._saved_at = datetime.now().isoformat(timespec="seconds")
             self._baseline = self._signature()
             return len(items)
@@ -2421,6 +2432,11 @@ class QueuePlanDialog(QDialog):
         return len(items)
 
     def _save_queue(self):
+        if self._history_edit_time and self._history_readonly:
+            QMessageBox.information(self, "แก้ประวัตินี้ไม่ได้",
+                "เป็นประวัติที่บันทึกจากเครื่องอื่น แก้ได้เฉพาะเครื่องที่บันทึก\n\n"
+                "ถ้าต้องการใช้ชุดนี้ ให้กด '✅ ใช้ชุดนี้เป็นคิวปัจจุบัน'")
+            return
         n_items = self._persist_plan()
         n_days = len([g for g in self._days if g])
         ts = datetime.now().strftime("%d/%m %H:%M:%S")
@@ -2464,7 +2480,7 @@ class QueuePlanDialog(QDialog):
 
     def closeEvent(self, ev):
         """ถามบันทึกก่อนปิดเฉพาะเมื่อมีการแก้ (ทั้งปุ่มปิดและกากบาท) — แค่เปิดดูจะไม่บันทึก"""
-        if self._signature() == self._baseline:
+        if self._signature() == self._baseline or (self._history_edit_time and self._history_readonly):
             ev.accept()
             return
         r = QMessageBox.question(self,
@@ -2559,14 +2575,15 @@ class QueueHistoryDialog(QDialog):
         bar.addWidget(self.btn_del)
         lay.addLayout(bar)
 
-        self.table = QTableWidget(0, 5)
+        self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(
-            ["☐", "เวลาบันทึก", "รายละเอียด", "จำนวนรายการ", "ยอดรวม (บาท)"])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            ["☐", "เวลาบันทึก", "ผู้บันทึก • เครื่อง", "รายละเอียด", "จำนวนรายการ", "ยอดรวม (บาท)"])
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(0, 40)     # ช่องติ๊กเลือก
-        self.table.setColumnWidth(1, 150)
-        self.table.setColumnWidth(3, 110)
-        self.table.setColumnWidth(4, 140)
+        self.table.setColumnWidth(1, 145)
+        self.table.setColumnWidth(2, 170)
+        self.table.setColumnWidth(4, 100)
+        self.table.setColumnWidth(5, 120)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -2581,15 +2598,41 @@ class QueueHistoryDialog(QDialog):
         lay.addWidget(self.lbl_sum)
 
         self._rows = []
+        self._all_rows = queue_history.load()      # แสดงของที่มีในเครื่องก่อน
+        self._sync_note = "☁️ กำลังดึงประวัติจาก cloud..."
+        self._sync_result = None
+        self._reload(fetch=False)
+        # ดึงจาก cloud เบื้องหลัง แล้วค่อยอัปเดตตาราง
+        self._sync_thread = threading.Thread(target=self._fetch_cloud, daemon=True)
+        self._sync_thread.start()
+        self._sync_timer = QTimer(self)
+        self._sync_timer.timeout.connect(self._check_cloud)
+        self._sync_timer.start(250)
+
+    def _fetch_cloud(self):
+        try:
+            self._sync_result = queue_history.refresh()
+        except Exception:
+            self._sync_result = False
+
+    def _check_cloud(self):
+        if self._sync_thread.is_alive():
+            return
+        self._sync_timer.stop()
+        self._sync_note = ("☁️ ข้อมูลล่าสุดจาก cloud" if self._sync_result else
+                           "⚠️ ต่อ cloud ไม่ได้ — แสดงข้อมูลที่มีในเครื่อง")
         self._reload()
 
-    def _reload(self):
+    def _reload(self, *_, fetch=True):
+        if fetch:
+            self._all_rows = queue_history.load()
+        keep = {self._rows[i]["key"] for i in self._checked_rows() if i < len(self._rows)}
         q = (self.search.text() or "").strip().lower()
-        rows = activity_log.load_queue_log()
+        rows = self._all_rows
         if q:
             rows = [r for r in rows
-                    if q in str(r.get("time", "")).lower()
-                    or q in str(r.get("detail", "")).lower()]
+                    if q in " ".join(str(r.get(k, "")) for k in
+                                     ("time", "detail", "user", "machine")).lower()]
         self._rows = rows
         self.table.setRowCount(0)
         for r in rows:
@@ -2600,21 +2643,25 @@ class QueueHistoryDialog(QDialog):
             chk = QTableWidgetItem()
             chk.setFlags((chk.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                          & ~Qt.ItemFlag.ItemIsEditable)
-            chk.setCheckState(Qt.CheckState.Unchecked)
+            chk.setCheckState(Qt.CheckState.Checked if r.get("key") in keep
+                              else Qt.CheckState.Unchecked)
             chk.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(row, 0, chk)
+            who = " • ".join(x for x in (r.get("user"), r.get("machine")) if x)
             vals = [str(r.get("time", "")).replace("T", " ")[:19],
+                    who + ("  (เครื่องนี้)" if r.get("mine") else ""),
                     r.get("detail", ""),
                     str(r.get("count", len(r.get("items") or []))),
                     fmt_amount(total)]
             for c, v in enumerate(vals, start=1):   # ขยับไปคอลัมน์ 1 เป็นต้นไป
                 item = QTableWidgetItem(v)
-                if c in (3, 4):
+                if c in (4, 5):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                item.setToolTip(v)
                 self.table.setItem(row, c, item)
         self._all_checked = False
         self.table.horizontalHeaderItem(0).setText("☐")
-        self.lbl_sum.setText(f"ทั้งหมด {len(rows)} ครั้งที่บันทึกคิว")
+        self.lbl_sum.setText(f"ทั้งหมด {len(rows)} ครั้งที่บันทึกคิว • {self._sync_note}")
 
     def _on_header_click(self, col):
         """กดหัวคอลัมน์แรก = ติ๊กเลือกทั้งหมด / กดอีกที = ปลดทั้งหมด"""
@@ -2682,7 +2729,7 @@ class QueueHistoryDialog(QDialog):
         dlim = getattr(qt, "_daily_limit", 150000) or 150000
         dlg = QueuePlanDialog([], dlim, assignments, self,
                               preset_days=preset_days, preset_dates=preset_dates,
-                              history_edit_time=r.get("time", ""))
+                              history_edit_time=r.get("time", ""), history_record=r)
         dlg.setWindowTitle(
             f"📋 แก้ไขคิว (จากประวัติ {str(r.get('time','')).replace('T',' ')[:16]})")
         dlg.exec()
@@ -2802,14 +2849,22 @@ class QueueHistoryDialog(QDialog):
             QMessageBox.information(self, "ยังไม่ได้เลือก",
                 "ติ๊ก ☑ หน้ารายการที่จะลบก่อน (หรือคลิกเลือกแถว)")
             return
-        targets = [self._rows[r] for r in rows if 0 <= r < len(self._rows)]
+        picked = [self._rows[r] for r in rows if 0 <= r < len(self._rows)]
+        targets = [r for r in picked if r.get("mine")]
+        others = len(picked) - len(targets)
+        if not targets:
+            QMessageBox.information(self, "ลบไม่ได้",
+                "ลบได้เฉพาะประวัติที่บันทึกจากเครื่องนี้ (มีคำว่า 'เครื่องนี้')")
+            return
         if QMessageBox.question(self, "ลบประวัติ",
-                f"ลบประวัติการจัดคิว {len(targets)} รายการที่เลือก?",
+                f"ลบประวัติการจัดคิว {len(targets)} รายการที่เลือก?\n(หายจากทุกเครื่อง)"
+                + (f"\n\nข้าม {others} รายการของเครื่องอื่น" if others else ""),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
                 ) != QMessageBox.StandardButton.Yes:
             return
         for r in targets:
-            activity_log.delete_queue_log(r.get("time", ""))
+            queue_history.delete(r)
+        self.table.setRowCount(0)      # ล้างติ๊กเดิมก่อนโหลดใหม่
         self._reload()
 
 
@@ -9956,7 +10011,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "4.7"
+APP_VERSION = "4.7.1"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10088,6 +10143,16 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 """
 
 CHANGELOG = [
+    {
+        "version": "4.7.1",
+        "date": "30/11/2569",
+        "title": "ประวัติการจัดคิวเห็นตรงกันทุกเครื่อง",
+        "items": [
+            "หน้า 'ประวัติการจัดคิว' ดึงจาก cloud — ทุกเครื่องเห็นเหมือนกัน เปลี่ยนเครื่องประวัติไม่หาย มีคอลัมน์ผู้บันทึกและเครื่อง",
+            "ดู / Export / ใช้เป็นคิวปัจจุบัน ได้จากทุกเครื่อง ส่วนแก้และลบได้เฉพาะประวัติของเครื่องตัวเอง",
+            "บันทึกคิวตอนเน็ตหลุด จะส่งขึ้น cloud ใหม่อัตโนมัติ",
+        ],
+    },
     {
         "version": "4.7",
         "date": "27/11/2569",
@@ -11438,7 +11503,6 @@ def main():
             import cloud_log
             cfg_m = config.load_config()
             if cloud_log.is_configured(cfg_m) and cloud_log.needs_migration():
-                import threading
                 def _bg_migrate():
                     a = activity_log.load_activity(); a.reverse()
                     q = activity_log.load_queue_log(); q.reverse()
@@ -11446,6 +11510,9 @@ def main():
                 threading.Thread(target=_bg_migrate, daemon=True).start()
         except Exception:
             pass
+
+        # ประวัติจัดคิว: ส่งของค้าง + ดึงสำเนาจาก cloud เบื้องหลัง
+        threading.Thread(target=queue_history.refresh, daemon=True).start()
 
         # Cloud Expense Tiers — sync urgent status + credit vendors across machines
         try:

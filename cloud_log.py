@@ -65,27 +65,25 @@ def append_activity(cfg: dict, user: str, action: str,
         return False
 
 
-def append_queue(cfg: dict, user: str, detail: str,
-                 items: list = None, company: str = "") -> bool:
+def _queue_row(user: str, detail: str, items: list, company: str, ts: str = "") -> dict:
+    return {
+        "timestamp": ts or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "username": user,
+        "detail": detail,
+        "company": company,
+        "item_count": len(items) if items else 0,
+        "items": json.dumps(items or [], ensure_ascii=False),
+        "machine": _machine,
+    }
+
+
+def append_queue(cfg: dict, row: dict) -> bool:
     url = cfg.get("supabase_url", "").rstrip("/")
     key = cfg.get("supabase_key", "")
     if not url or not key:
         return False
     try:
-        r = requests.post(
-            f"{url}/rest/v1/queue_logs",
-            headers=_headers(key),
-            json={
-                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "username": user,
-                "detail": detail,
-                "company": company,
-                "item_count": len(items) if items else 0,
-                "items": json.dumps(items or [], ensure_ascii=False),
-                "machine": _machine,
-            },
-            timeout=10,
-        )
+        r = requests.post(f"{url}/rest/v1/queue_logs", headers=_headers(key), json=row, timeout=20)
         return r.status_code in (200, 201)
     except Exception:
         return False
@@ -104,13 +102,20 @@ def append_activity_async(cfg: dict, user: str, action: str,
 
 
 def append_queue_async(cfg: dict, user: str, detail: str,
-                       items: list = None, company: str = ""):
+                       items: list = None, company: str = "", ts: str = ""):
+    """จดลงรายการค้างส่งก่อน → ส่งเบื้องหลัง → ส่งถึงแล้วค่อยลบออก
+    (เน็ตหลุด/ปิดโปรแกรมกลางคัน จะถูกส่งใหม่รอบหน้า)"""
     if not is_configured(cfg):
         return
-    t = threading.Thread(target=append_queue,
-                         args=(cfg, user, detail, items, company),
-                         daemon=True)
-    t.start()
+    import queue_history
+    row = _queue_row(user, detail, items, company, ts)
+    queue_history.add_pending(row)
+
+    def _send():
+        if append_queue(cfg, row):
+            queue_history.remove_pending(row)
+
+    threading.Thread(target=_send, daemon=True).start()
 
 
 # ── SELECT (read logs) ───────────────────────────────────────────

@@ -113,8 +113,9 @@ def load_activity() -> list:
 def log_queue(detail: str, items: list = None, company: str = "") -> None:
     user = current_user()
     rows = _load("kcash_queue_log.json")
+    now = datetime.now().isoformat(timespec="seconds")
     rows.append({
-        "time":    datetime.now().isoformat(timespec="seconds"),
+        "time":    now,
         "user":    user,
         "detail":  detail,
         "company": company,
@@ -126,7 +127,8 @@ def log_queue(detail: str, items: list = None, company: str = "") -> None:
     if cc.get("supabase_url"):
         try:
             import cloud_log
-            cloud_log.append_queue_async(cc, user, detail, items, company)
+            cloud_log.append_queue_async(cc, user, detail, items, company,
+                                         ts=now.replace("T", " "))
         except Exception:
             pass
 
