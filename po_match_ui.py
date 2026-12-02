@@ -9,7 +9,7 @@
 import re
 from datetime import date
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDate, QLocale
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QDate, QLocale, QTimer
 from PyQt6.QtGui import QPixmap, QBrush, QColor
 from PyQt6.QtWidgets import (
     QWidget, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget, QTableWidgetItem,
@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 import activity_log
 import flowaccount as fa
 import po_match as pm
+import po_accounts as pa
 from config import load_config
 
 MAX_DOCS = 3000      # จำนวน PO / EXP ล่าสุดต่อบริษัทที่ดึงมาเทียบ
@@ -138,6 +139,8 @@ class DataWorker(QThread):
 
     def run(self):
         pos, exps, errors = [], [], []
+        self.categories, self.guessers = {}, {}
+        pa.refresh()                                   # ความจำหมวดบัญชีจาก cloud (เงียบถ้าออฟไลน์)
         for c in companies():
             try:
                 self.progress.emit(f"ดึงใบสั่งซื้อ {c.get('label', '')} ...")
@@ -146,6 +149,11 @@ class DataWorker(QThread):
                 e = fa.get_all_expenses(c["client_id"], c["client_secret"], max_records=MAX_DOCS)
                 pos += tag(p, c)
                 exps += tag(e, c)
+                try:
+                    self.categories[c["client_id"]] = fa.get_expense_categories(c["client_id"], c["client_secret"])
+                except Exception:               # noqa: BLE001
+                    self.categories[c["client_id"]] = []
+                self.guessers[c["client_id"]] = pa.Guesser(e)
             except Exception as exc:            # noqa: BLE001
                 errors.append(f"{c.get('label', '')}: {exc}")
         self.done.emit(pos, exps, errors)
@@ -156,13 +164,14 @@ class CreateWorker(QThread):
     progress = pyqtSignal(str)
     row_done = pyqtSignal(object, str, str, object)     # row, สถานะ, ข้อความ, EXP ที่สร้าง
 
-    def __init__(self, jobs, expenses, doc_date, credit_days, billing_no, parent=None, made=None):
+    def __init__(self, jobs, expenses, doc_date, credit_days, billing_no, parent=None, made=None, catalogs=None):
         super().__init__(parent)
         self.jobs = jobs                  # [(row, action, files)]  action: create | attach
         self.expenses = list(expenses)
         self.doc_date, self.credit_days, self.billing_no = doc_date, credit_days, billing_no
         self._made = made if made is not None else set()     # EXP ที่โปรแกรมสร้างเองในรอบใช้งานนี้
         self._categories = {}
+        self.catalogs = catalogs or {}
 
     def run(self):
         for i, (row, action, files) in enumerate(self.jobs, 1):
@@ -212,11 +221,18 @@ class CreateWorker(QThread):
             raise ValueError(f"เกินยอดคงเหลือของ PO (ออก EXP แล้ว {used:,.2f})")
         if cid not in self._categories:
             self._categories[cid] = fa.get_expense_categories(cid, sec)
+        code = row.get("acct_code")
+        if not code:
+            raise ValueError("ยังไม่ได้เลือกหมวดบัญชี")
+        cat = self.catalogs.get(cid) or pa.account_catalog(self._categories[cid], company_exps)
         body = pm.build_expense(dict(row, po=detail), company_exps, self.doc_date, self.credit_days,
-                                self.billing_no, self._categories[cid])
+                                self.billing_no, self._categories[cid], account_code=code, catalog=cat)
         try:
             made = fa.create_expense(cid, sec, body)
-        except fa.FlowAccountError:
+        except fa.FlowAccountError as exc:
+            if "CategoryId" in str(exc):
+                raise ValueError("FlowAccount ไม่รับหมวดบัญชีนี้ผ่านระบบ (เป็นบัญชีที่ไม่มีหมวดแบบธุรกิจ) — "
+                                 "ลองเลือกหมวดที่มีชื่อแบบธุรกิจ (กดสลับรายการหมวด) หรือสร้าง EXP ในเว็บ")
             raise
         except Exception as exc:
             raise ValueError(f"ไม่ได้รับคำตอบจาก FlowAccount — ตรวจในระบบก่อนลองใหม่ ({exc})")
@@ -424,7 +440,7 @@ class PoMatchTab(QWidget):
     status_message = pyqtSignal(str)
 
     COLS = ["✓", "เลขที่บิล", "วันที่บิล", "ยอดวางบิล", "PO ที่จับคู่", "ยอด PO", "ออก EXP แล้ว",
-            "สถานะ", "หมายเหตุ", "PO", "รายการ", "ใบกำกับ"]
+            "หมวดบัญชี", "สถานะ", "หมายเหตุ", "PO", "รายการ", "ใบกำกับ"]
 
     def __init__(self):
         super().__init__()
@@ -435,6 +451,8 @@ class PoMatchTab(QWidget):
         self._billing_total = 0.0
         self._filling = False
         self._made = set()
+        self.categories, self.catalogs, self.guessers = {}, {}, {}
+        self.acct_view = pa.get_view()
         self._build()
 
     # ── หน้าจอ ──
@@ -493,6 +511,10 @@ class PoMatchTab(QWidget):
         self.lbl_due.setStyleSheet("font-weight:700;")
         head2.addWidget(self.lbl_due)
         head2.addStretch()
+        head2.addWidget(QLabel("รายการหมวด:"))
+        self.btn_view = button("", "#0f766e", self._toggle_view)
+        head2.addWidget(self.btn_view)
+        self._update_view_button()
         lay.addLayout(head2)
 
         self.lbl_summary = QLabel("เลือกใบวางบิลของซัพพลายเออร์เพื่อเริ่ม (รูป หรือ PDF)")
@@ -504,8 +526,8 @@ class PoMatchTab(QWidget):
         self.tbl.setHorizontalHeaderLabels(self.COLS)
         self.tbl.verticalHeader().setVisible(False)
         hh = self.tbl.horizontalHeader()
-        hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-        for c, w in enumerate([34, 110, 85, 95, 120, 95, 95, 130, 0, 80, 80, 80]):
+        hh.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        for c, w in enumerate([34, 110, 85, 95, 120, 95, 95, 230, 130, 0, 80, 80, 80]):
             if w:
                 self.tbl.setColumnWidth(c, w)
         self.tbl.setStyleSheet("QTableWidget{border:1px solid #e2e8f0;font-size:12px;}")
@@ -614,16 +636,24 @@ class PoMatchTab(QWidget):
     # ── จับคู่ ──
     def run_match(self):
         w = DataWorker(self)
-        w.done.connect(self._data_ready)
+        w.done.connect(lambda p, e, er, w=w: self._data_ready(p, e, er, getattr(w, "categories", {}),
+                                                              getattr(w, "guessers", {})))
         self._run_worker(w, "กำลังดึงใบสั่งซื้อและค่าใช้จ่ายจาก FlowAccount...")
 
-    def _data_ready(self, pos, exps, errors):
+    def _data_ready(self, pos, exps, errors, categories=None, guessers=None):
         if errors:
             QMessageBox.warning(self, "ดึงข้อมูลไม่ครบ",
                 "\n".join(errors) + "\n\nบริษัทที่ดึงไม่ได้จะไม่ถูกจับคู่ และไม่ควรสร้าง EXP จนกว่าจะดึงได้ครบ")
         if not pos:
             return
         self.pos, self.expenses = pos, exps
+        self.categories = categories or {}
+        self.guessers = guessers or {}
+        self.catalogs = {}
+        for c in companies():
+            cid = c.get("client_id")
+            mine = [e for e in exps if e.get("_co_id") == cid]
+            self.catalogs[cid] = pa.account_catalog(self.categories.get(cid, []), mine)
         current = self.cb_company.currentData()
         self.cb_company.clear()
         self.cb_company.addItem("ทุกบริษัท", "")
@@ -669,9 +699,73 @@ class PoMatchTab(QWidget):
             if not r.get("created"):
                 r.pop("result", None)
                 r.pop("result_note", None)
-                # ติ๊กให้เฉพาะที่มั่นใจ
-                r["checked"] = r["status"] == pm.READY
+                self._set_account(r)
+                # ติ๊กให้เฉพาะที่มั่นใจ (และมีหมวดบัญชีแล้ว)
+                r["checked"] = r["status"] == pm.READY and bool(r.get("acct_code"))
         self._render()
+
+    # ── หมวดบัญชี ──
+    def _catalog_of(self, po) -> dict:
+        return self.catalogs.get((po or {}).get("_co_id")) or {}
+
+    def _set_account(self, r):
+        """เสนอ/ใส่หมวดบัญชีของแถว — ที่ผู้ใช้เลือกเองแล้ว (PO เดิม) ไม่เปลี่ยน"""
+        po = r.get("po")
+        if not po or r.get("status") in (pm.EXISTS, pm.BLOCK, pm.OVER):
+            r.pop("acct_code", None)
+            r.pop("acct_hint", None)
+            return
+        key = pm.serial(po)
+        if r.get("acct_src") == "manual" and r.get("acct_po") == key and r.get("acct_code"):
+            return
+        cat = self._catalog_of(po)
+        s = pa.suggest(po, cat, [e for e in self.expenses if e.get("_co_id") == po.get("_co_id")],
+                       self.guessers.get(po.get("_co_id")))
+        r["acct_po"], r["acct_src"], r["acct_hint"] = key, s["source"], s["note"]
+        r["acct_suggest"] = s["code"] if s["source"] == "guess" else ""
+        r["acct_code"] = s["code"] if s["fill"] else ""
+
+    def _acct_combo(self, r) -> QComboBox:
+        cat = self._catalog_of(r.get("po"))
+        cb = QComboBox()
+        cb.setStyleSheet("QComboBox{font-size:11px;}")
+        cur = r.get("acct_code") or ""
+        cb.addItem("— เลือกหมวดบัญชี —", "")
+        if r.get("acct_suggest") and r["acct_suggest"] in cat:
+            cb.addItem("💡 แนะนำ: " + pa.label(cat[r["acct_suggest"]], self.acct_view), r["acct_suggest"])
+        if cur == pa.SENTINEL_PO:
+            cb.addItem("ตามรหัสบัญชีของแต่ละรายการใน PO", pa.SENTINEL_PO)
+        for code, ent in cat.items():
+            if self.acct_view == "biz" and not ent.get("biz") and code != cur:
+                continue
+            cb.addItem(pa.label(ent, self.acct_view), code)
+        i = cb.findData(cur)
+        cb.setCurrentIndex(i if i >= 0 else 0)
+        if not cur:
+            cb.setStyleSheet("QComboBox{font-size:11px;border:1px solid #dc2626;}")
+        cb.setToolTip(r.get("acct_hint", ""))
+        cb.setMaxVisibleItems(25)
+        cb.activated.connect(lambda _i, x=r, c=cb: self._acct_chosen(x, c.currentData()))
+        return cb
+
+    def _acct_chosen(self, r, code):
+        r["acct_code"] = code or ""
+        r["acct_src"] = "manual" if code else r.get("acct_src")
+        if code and r.get("status") == pm.READY:
+            r["checked"] = True
+        elif not code:
+            r["checked"] = False
+        QTimer.singleShot(0, self._render)
+
+    def _toggle_view(self):
+        self.acct_view = "biz" if self.acct_view == "acct" else "acct"
+        pa.set_view(self.acct_view)
+        self._update_view_button()
+        self._render()
+
+    def _update_view_button(self):
+        self.btn_view.setText("ผังนักบัญชี (รหัส) ⇄ ธุรกิจ" if self.acct_view == "acct" else "ธุรกิจ ⇄ ผังนักบัญชี (รหัส)")
+        self.btn_view.setToolTip("สลับรายการหมวดในช่อง 'หมวดบัญชี' ระหว่างชื่อแบบนักบัญชี (มีรหัส) กับชื่อแบบธุรกิจ")
 
     # ── ตาราง ──
     def _render(self):
@@ -692,7 +786,7 @@ class PoMatchTab(QWidget):
             self.tbl.setItem(i, 0, chk)
             vals = [r.get("inv_no", ""), th_date(r.get("date")), money(r["amount"]),
                     pm.serial(po) if po else "-", money(po.get("grandTotal")) if po else "-",
-                    money(r.get("used")) if po else "-", label, r.get("result_note") or r.get("note", "")]
+                    money(r.get("used")) if po else "-", "", label, r.get("result_note") or r.get("note", "")]
             for c, v in enumerate(vals, start=1):
                 it = QTableWidgetItem(v)
                 editable = c in (1, 3) and not r.get("created")
@@ -707,14 +801,18 @@ class PoMatchTab(QWidget):
                     tip = f"{po.get('contactName')}\n{po.get('projectName') or ''}\n{po.get('_co_name', '')}"
                 if c == 6 and exists:
                     tip = f"{pm.serial(exists)} {money(exists.get('grandTotal'))}"
+                if c == 7:
+                    it.setBackground(QBrush(QColor("#ffffff")))
                 it.setToolTip(tip)
                 self.tbl.setItem(i, c, it)
             if self.pos and not r.get("created"):
-                self.tbl.setCellWidget(i, 9, self._cell_button("เลือก PO", lambda _=False, x=r: self.pick_po(x)))
+                if po and "acct_code" in r:
+                    self.tbl.setCellWidget(i, 7, self._acct_combo(r))
+                self.tbl.setCellWidget(i, 10, self._cell_button("เลือก PO", lambda _=False, x=r: self.pick_po(x)))
                 if po and not pm.unsupported_reason(po) and r.get("status") != pm.EXISTS:
-                    self.tbl.setCellWidget(i, 10, self._cell_button("จำนวน", lambda _=False, x=r: self.pick_items(x)))
+                    self.tbl.setCellWidget(i, 11, self._cell_button("จำนวน", lambda _=False, x=r: self.pick_items(x)))
             if r.get("invoice"):
-                self.tbl.setCellWidget(i, 11, self._cell_button("🖼 ดู", lambda _=False, x=r: self.view_invoice(x)))
+                self.tbl.setCellWidget(i, 12, self._cell_button("🖼 ดู", lambda _=False, x=r: self.view_invoice(x)))
         self._filling = False
         self._update_summary()
         self._update_buttons()
@@ -734,7 +832,7 @@ class PoMatchTab(QWidget):
             return bool(r.get("result") == "created" and r.get("attach_failed"))
         if r.get("status") == pm.EXISTS:
             return True
-        return r.get("status") in (pm.READY, pm.CONFIRM) and bool(r.get("qtys"))
+        return r.get("status") in (pm.READY, pm.CONFIRM) and bool(r.get("qtys")) and bool(r.get("acct_code"))
 
     def _update_summary(self):
         if not self.rows:
@@ -856,8 +954,10 @@ class PoMatchTab(QWidget):
             if attach_only:
                 lines.append(f"📎 แนบเข้า {pm.serial(r['existing'])}  {money(r['amount'])}")
             else:
+                ent = self._catalog_of(r["po"]).get(r.get("acct_code"))
+                acct = pa.label(ent) if ent else ("ตามรหัสใน PO" if r.get("acct_code") == pa.SENTINEL_PO else "-")
                 lines.append(f"➕ สร้าง EXP จาก {pm.serial(r['po'])} ({r['po'].get('_co_name', '')})  "
-                             f"{money(r['amount'])}  บิล {r.get('inv_no') or '-'}"
+                             f"{money(r['amount'])}  บิล {r.get('inv_no') or '-'}  หมวด: {acct}"
                              + ("  ⚠️ ตรวจก่อน" if r.get("status") == pm.CONFIRM else ""))
         n_new = sum(1 for _, a, _ in jobs if a == "create")
         box = QMessageBox(self)
@@ -877,7 +977,8 @@ class PoMatchTab(QWidget):
             return
         self._results = []
         w = CreateWorker(jobs, self.expenses, self.de.date().toString("yyyy-MM-dd"),
-                         self.sp_credit.value(), self.ed_billno.text().strip(), self, made=self._made)
+                         self.sp_credit.value(), self.ed_billno.text().strip(), self, made=self._made,
+                         catalogs=self.catalogs)
         w.row_done.connect(self._row_done)
         self._run_worker(w, "กำลังสร้าง EXP และแนบเอกสาร...")
         self._render()
@@ -887,6 +988,10 @@ class PoMatchTab(QWidget):
         row["checked"] = False
         row["result_note"] = message
         if state == "created":
+            if row.get("acct_src") == "manual" and row.get("po"):
+                pa.remember(row["po"].get("contactName") or "",
+                            [(i.get("name") or i.get("description") or "") for i in row["po"].get("items") or []],
+                            row.get("acct_code"))
             row["created"] = True
             row["existing"] = exp
             row["result"] = "created"

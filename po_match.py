@@ -570,7 +570,8 @@ def _int(v):
 
 
 def build_expense(row: dict, expenses: list, doc_date: str, credit_days: int,
-                  billing_no: str = "", categories: list = None) -> dict:
+                  billing_no: str = "", categories: list = None,
+                  account_code: str = None, catalog: dict = None) -> dict:
     """ข้อมูลส่งสร้าง EXP (POST /expenses) จากแถวที่จับคู่แล้ว — ValueError ถ้าข้อมูลไม่พอ"""
     po, qtys = row["po"], row["qtys"]
     if not po or not qtys:
@@ -587,7 +588,13 @@ def build_expense(row: dict, expenses: list, doc_date: str, credit_days: int,
     for it, q in zip(po["items"], qtys):
         if q <= 0:
             continue
-        acct = account_template(it, po, expenses, categories)
+        if account_code and account_code != "PO":       # ผู้ใช้/ตัวแนะนำเลือกหมวดบัญชีให้ทุกรายการ
+            ent = (catalog or {}).get(str(account_code))
+            if not ent:
+                raise ValueError(f"ไม่พบหมวดบัญชี {account_code}")
+            acct = dict(ent["tpl"])
+        else:
+            acct = account_template(it, po, expenses, categories)
         if not acct:
             raise ValueError(f"หารหัสบัญชีของ '{it.get('name') or it.get('description', '')[:30]}' ไม่เจอ "
                              "(ยังไม่เคยมี EXP ใช้บัญชีนี้)")

@@ -3808,6 +3808,11 @@ class QueueTab(QWidget):
         self.btn_add     = QPushButton("➕ เพิ่มรายการ")
         self.btn_export_link = QPushButton("🔗 Export Link")
         self.btn_csv     = QPushButton("⬇️ Export PDF / Excel")
+        self.btn_kbank   = QPushButton("🏦 Export KBank")
+        self.btn_sup_acc = QPushButton("📋 บัญชีซัพพลายเออร์")
+        self.btn_sup_acc.setToolTip("นำเข้า/อัปเดตไฟล์ 'เลขที่บัญชีซัพพลายเออร์' (Excel) ที่ใช้เติมบัญชีตอน Export KBank")
+        self.btn_sup_acc.clicked.connect(self._open_supplier_accounts)
+        self.btn_kbank.setToolTip("ใส่รายการจ่ายของวันที่เลือก ลงเทมเพลต KBank Excel (.xlsm) เพื่อนำไปอัปโหลดทำจ่าย")
         self.btn_paid    = QPushButton("✅ Mark จ่ายแล้ว")
         self.btn_sharelinks = QPushButton("🔗 ดึงลิงก์แชร์")
         self.btn_monday  = QPushButton("☁️ Sync → monday.com")
@@ -3817,12 +3822,13 @@ class QueueTab(QWidget):
         self.btn_add.clicked.connect(self._open_add_dialog)
         self.btn_export_link.clicked.connect(self._export_link)
         self.btn_csv.clicked.connect(self._download_csv)
+        self.btn_kbank.clicked.connect(self._export_kbank)
         self.btn_paid.clicked.connect(self._mark_paid)
         self.btn_sharelinks.clicked.connect(self._fetch_share_links)
         self.btn_monday.clicked.connect(self._sync_monday)
         self.btn_refresh_cache.clicked.connect(self._refresh_monday_cache)
 
-        for btn in (self.btn_export_link, self.btn_csv, self.btn_paid):
+        for btn in (self.btn_export_link, self.btn_csv, self.btn_kbank, self.btn_paid):
             btn.setEnabled(False)
 
         self.btn_sharelinks.setToolTip("ดึงลิงก์แชร์อัตโนมัติให้รายการที่ติ๊ก (ถ้าไม่ติ๊ก = ทั้งหน้า)")
@@ -3831,6 +3837,8 @@ class QueueTab(QWidget):
         self._style_btn(self.btn_add,     "#0891b2")  # cyan
         self._style_btn(self.btn_export_link, "#2563eb")  # blue
         self._style_btn(self.btn_csv,     C_PRIMARY)
+        self._style_btn(self.btn_kbank,   "#059669")  # green
+        self._style_btn(self.btn_sup_acc, "#0f766e")
         self._style_btn(self.btn_paid,    C_SUCCESS)
         self._style_btn(self.btn_sharelinks, "#0d9488")  # teal
         self._style_btn(self.btn_monday,  C_PURPLE)
@@ -3937,6 +3945,8 @@ class QueueTab(QWidget):
         toolbar.addWidget(self.lbl_fetched)
         toolbar.addWidget(self.btn_export_link)
         toolbar.addWidget(self.btn_csv)
+        toolbar.addWidget(self.btn_kbank)
+        toolbar.addWidget(self.btn_sup_acc)
         toolbar.addWidget(self.btn_sharelinks)
         toolbar.addWidget(self.btn_paid)
         layout.addLayout(toolbar)
@@ -5377,6 +5387,7 @@ class QueueTab(QWidget):
         self.lbl_count.setText(f"{n} รายการที่เลือก")
         # Export ใช้ได้เมื่อมีข้อมูล (ไม่ติ๊ก = export คิวทั้งหมดหลายวัน)
         self.btn_csv.setEnabled(bool(self._expenses))
+        self.btn_kbank.setEnabled(bool(self._expenses))
         self.btn_export_link.setEnabled(bool(self._expenses))
         self.btn_paid.setEnabled(n > 0)
         self.btn_mark_pending.setEnabled(n > 0)
@@ -5993,6 +6004,127 @@ class QueueTab(QWidget):
         QMessageBox.information(self, "✅ สำเร็จ",
             f"บันทึกแล้ว {len(exps)} รายการ • จัดคิว {n_days} วัน:\n\n"
             f"📊 {xlsx_path}\n📄 {pdf_path}")
+
+    def _export_kbank(self):
+        """ใส่รายการจ่ายของ 'วันที่เลือก' (ตามคิวที่จัดไว้) ลงเทมเพลต KBank Excel (.xlsm)"""
+        import kbank_template
+        from PyQt6.QtWidgets import QInputDialog
+        self._sync_now()
+        pool = [e for e in self._expenses
+                if not _is_paid(e) and _amount(e) > 0
+                and not paid_pending.is_pending(_exp_id(e))
+                and not rejected.is_rejected(_exp_id(e))]
+        days = [d for d in self._days_saved_or_distribute(pool) if d["items"]] if pool else []
+        if not days:
+            QMessageBox.information(self, "ไม่มีรายการ", "ไม่มีรายการในคิว — กด 🔄 รีเฟรช ดึงข้อมูลก่อนครับ")
+            return
+        labels = []
+        for i, d in enumerate(days, 1):
+            dt = d.get("date")
+            ds = dt.strftime("%d/%m/%Y") if hasattr(dt, "strftime") else "-"
+            labels.append(f"วันที่ {i} • {ds} • {len(d['items'])} รายการ • {fmt_amount(sum(_amount(e) for e in d['items']))} บาท")
+        pick, ok = QInputDialog.getItem(self, "Export KBank", "เลือกวันที่จะใส่ลงเทมเพลต (1 ไฟล์ = 1 วัน):",
+                                        labels, 0, False)
+        if not ok:
+            return
+        day = days[labels.index(pick)]
+
+        tpl = kbank_template.default_template()          # เทมเพลตฝังมากับโปรแกรม ไม่ต้องเลือก
+        try:
+            kbank_template.check_template(tpl)
+        except kbank_template.TemplateError as exc:
+            QMessageBox.warning(self, "เทมเพลตไม่พร้อมใช้", str(exc))
+            return
+
+        dt = day.get("date") if hasattr(day.get("date"), "strftime") else date.today()
+        import supplier_accounts
+        import kbank_settings
+        from supplier_accounts_ui import KbankCompaniesDialog
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            supplier_accounts.refresh()                  # ให้ข้อมูลตรงกับเครื่องอื่นก่อนเติม
+            kbank_settings.refresh()
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not supplier_accounts.has_data() and not self._import_supplier_accounts(first=True):
+            return
+        # บริษัทผู้จ่าย (ชื่อบริษัท + บัญชีหักเงิน) = ตัวที่เลือกใช้ในหน้า 'บัญชีซัพพลายเออร์' → ⚙️  (ค่าเริ่มต้น Hollywood)
+        payer = kbank_settings.get_default()
+        if not payer:
+            QMessageBox.information(self, "ยังไม่ได้ตั้งบริษัทผู้จ่าย",
+                                    "ยังไม่มีบริษัท/บัญชีหักเงินสำหรับ KBank — เพิ่มแล้วติ๊ก 'ใช้' ก่อน")
+            KbankCompaniesDialog(self).exec()
+            payer = kbank_settings.get_default()
+            if not payer:
+                return
+        st = kbank_settings.get(payer)
+
+        desk = os.path.join(os.path.expanduser("~"), "Desktop")
+        out, _ = QFileDialog.getSaveFileName(
+            self, "บันทึกไฟล์ KBank", os.path.join(desk, f"KBank_Payment_{dt.strftime('%Y%m%d')}.xlsm"),
+            "Excel Macro-Enabled (*.xlsm)")
+        if not out:
+            return
+        if not out.lower().endswith(".xlsm"):
+            out += ".xlsm"
+        if os.path.abspath(out) == os.path.abspath(tpl):
+            QMessageBox.warning(self, "ชื่อไฟล์ซ้ำเทมเพลต", "ห้ามบันทึกทับเทมเพลตต้นฉบับ — ตั้งชื่อไฟล์ใหม่")
+            return
+        rows = kbank_template.rows_from_expenses(day["items"], _vendor, _doc_no, _amount)
+        report = supplier_accounts.apply(rows)        # เติมชื่อ/ธนาคาร/เลขบัญชีจากไฟล์บัญชีซัพพลายเออร์
+        try:
+            kbank_template.fill(tpl, out, rows, int(dt.strftime("%d%m%Y")), "KC" + dt.strftime("%Y%m%d"),
+                                company_name=st["name"], debit_account=kbank_settings.account_digits(st["account"]))
+        except Exception as exc:                       # noqa: BLE001
+            QMessageBox.critical(self, "❌ ผิดพลาด", f"สร้างไฟล์ไม่สำเร็จ:\n{exc}")
+            return
+        total = sum(r["amount"] for r in rows)
+        activity_log.log("Export KBank", f"{payer} • {len(rows)} รายการ • {fmt_amount(total)} บาท → {os.path.basename(out)}")
+        self.status_message.emit(f"Export KBank แล้ว: {len(rows)} รายการ")
+        msg = (f"ผู้จ่าย: {st['name']}\nวันที่มีผล {dt.strftime('%d/%m/%Y')}\n\n"
+               f"ใส่ลงเทมเพลตแล้ว {len(rows)} รายการ รวม {fmt_amount(total)} บาท\n{out}\n\n"
+               f"✅ เติมชื่อ/ธนาคาร/เลขบัญชีจากไฟล์บัญชีซัพพลายเออร์ครบ {report['ok']} รายการ")
+        if report["problems"]:
+            msg += f"\n\n⚠️ {len(report['problems'])} รายการ เติมบัญชีไม่ได้ (ต้องใส่เองในไฟล์):\n"
+            msg += "\n".join(f"• {n} — {why}" for n, why in report["problems"][:15])
+            if len(report["problems"]) > 15:
+                msg += f"\n... และอีก {len(report['problems']) - 15} รายการ"
+        QMessageBox.information(self, "✅ สำเร็จ", msg + "\n\nตรวจความถูกต้องก่อนอัปโหลดทุกครั้ง")
+
+    def _open_supplier_accounts(self):
+        """เปิดหน้าจัดการบัญชีซัพพลายเออร์ (เพิ่ม/แก้/ลบ/นำเข้า Excel)"""
+        import supplier_accounts
+        from supplier_accounts_ui import SupplierAccountsDialog
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            supplier_accounts.refresh()                  # ดึงข้อมูลล่าสุดจากทุกเครื่อง
+        finally:
+            QApplication.restoreOverrideCursor()
+        names = sorted({_vendor(e) for e in self._expenses
+                        if not _is_paid(e) and _vendor(e)})
+        res = supplier_accounts.resolve(names) if names else {}
+        missing = [n for n in names if res.get(n, {}).get("status") != "ok"]
+        SupplierAccountsDialog(missing, self).exec()
+
+    def _import_supplier_accounts(self, first=False) -> bool:
+        """นำเข้า/อัปเดตไฟล์ 'เลขที่บัญชีซัพพลายเออร์' (Excel) — ใช้เติมบัญชีตอน Export KBank"""
+        import supplier_accounts
+        desk = os.path.join(os.path.expanduser("~"), "Desktop")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "เลือกไฟล์ 'เลขที่บัญชีซัพพลายเออร์' (Excel)" + (" — ครั้งแรกครั้งเดียว" if first else ""),
+            desk, "Excel (*.xlsx *.xlsm)")
+        if not path:
+            return False
+        try:
+            n = supplier_accounts.import_xlsx(path)
+        except Exception as exc:                       # noqa: BLE001
+            QMessageBox.critical(self, "❌ นำเข้าไม่สำเร็จ", str(exc))
+            return False
+        activity_log.log("นำเข้าบัญชีซัพพลายเออร์", f"{n} รายการจาก {os.path.basename(path)}")
+        if not first:
+            QMessageBox.information(self, "✅ นำเข้าแล้ว", f"นำเข้าบัญชีซัพพลายเออร์ {n} รายการ (แทนที่ข้อมูลเดิม)")
+        return True
 
     def _mark_paid(self):
         exps = self._selected_expenses()
@@ -10012,7 +10144,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "4.8"
+APP_VERSION = "4.9"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10144,6 +10276,29 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 """
 
 CHANGELOG = [
+    {
+        "version": "4.8.1",
+        "date": "02/12/2569",
+        "title": "PO Match: เลือกหมวดบัญชีของ EXP ได้เอง + ระบบแนะนำ",
+        "items": [
+            "เพิ่มคอลัมน์ 'หมวดบัญชี' ในตาราง PO Match: ถ้า PO/ประวัติบอกบัญชีได้ชัด ใส่ให้ ถ้าไม่ชัดให้เลือกเอง (ช่องแดง)",
+            "ปุ่มสลับรายการหมวด: ผังนักบัญชี (มีรหัส) เป็นค่าเริ่มต้น ⇄ ชื่อแบบธุรกิจ",
+            "ระบบเดาจากชื่อรายการ แสดงเป็น 'แนะนำ' ในรายการ (ไม่ใส่ให้เอง) และจำหมวดที่เลือกไว้ใช้รอบหน้า (แชร์ทุกเครื่อง)",
+            "แก้: PO ที่รายการไม่มีรหัสบัญชี สร้าง EXP ไม่ได้ — ตอนนี้เลือกหมวดเองได้",
+        ],
+    },
+    {
+        "version": "4.9",
+        "date": "02/12/2569",
+        "title": "Export KBank + บัญชีซัพพลายเออร์ + PO Match เลือกหมวดบัญชี",
+        "items": [
+            "ปุ่ม Export KBank: ใส่รายการจ่ายของวันที่เลือกลงเทมเพลต KBank Excel (.xlsm) ที่ฝังมากับโปรแกรม (1 เอกสาร = 1 แถว)",
+            "เติมชื่อผู้รับเงิน ธนาคาร เลขบัญชี จากหน้า 'บัญชีซัพพลายเออร์' (เพิ่ม/แก้/ลบ/นำเข้า Excel) ซิงก์ทุกเครื่อง",
+            "ตั้งบริษัทผู้จ่าย + บัญชีหักเงิน KBank ได้หลายบริษัท เลือกใช้ได้ทีละบริษัท (ปุ่ม ⚙️ ในหน้าบัญชีซัพพลายเออร์)",
+            "PO Match (แท็บ 'ใบวางบิล --> To EXP'): เลือกหมวดบัญชีของ EXP ได้เอง สลับผังนักบัญชี/ธุรกิจ มีตัวแนะนำและจำที่เลือกไว้",
+            "แก้: สร้าง EXP จาก PO ไม่สำเร็จเพราะ FlowAccount ต้องการรหัสหมวด (CategoryId)",
+        ],
+    },
     {
         "version": "4.8",
         "date": "01/12/2569",
@@ -10997,7 +11152,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.queue_tab, "📋  คิวจ่ายเงิน")
         self.tabs.addTab(self.stmt_tab,  "🏦  Statement Matching")
         self.tabs.addTab(self.slip_tab,  "✂️  ตัดบิล (จับคู่สลิป)")
-        self.tabs.addTab(self.po_match_tab, "🧾  PO Match (ใบวางบิล → EXP)")
+        self.tabs.addTab(self.po_match_tab, "🧾  ใบวางบิล --> To EXP")
         self.tabs.addTab(self.log_tab,   "📜  Log")
 
         # Dev Console — เฉพาะ dev mode (พับเก็บได้)
@@ -11528,6 +11683,12 @@ def main():
 
         # ประวัติจัดคิว: ส่งของค้าง + ดึงสำเนาจาก cloud เบื้องหลัง
         threading.Thread(target=queue_history.refresh, daemon=True).start()
+        # บัญชีซัพพลายเออร์: ดึงจาก cloud ให้ตรงกันทุกเครื่อง
+        try:
+            import supplier_accounts
+            threading.Thread(target=supplier_accounts.refresh, daemon=True).start()
+        except Exception:
+            pass
 
         # Cloud Expense Tiers — sync urgent status + credit vendors across machines
         try:
