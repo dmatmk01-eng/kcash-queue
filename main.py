@@ -55,6 +55,7 @@ from bank_slip import (parse_payment_report, match_slip_to_expenses,
                        _exp_serial as _slip_exp_serial, _date_distance as _slip_date_dist)
 import activity_log
 import queue_history
+from po_match_ui import PoMatchTab
 import paid_pending
 import queue_plan
 import rejected
@@ -10011,7 +10012,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "4.7.1"
+APP_VERSION = "4.8"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10143,6 +10144,17 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 """
 
 CHANGELOG = [
+    {
+        "version": "4.8",
+        "date": "01/12/2569",
+        "title": "PO Match: ใบวางบิลซัพพลายเออร์ → จับคู่ PO → สร้าง EXP",
+        "items": [
+            "แท็บใหม่ PO Match อ่านใบวางบิลและใบกำกับแผ่นใน (รูป/PDF) จับคู่กับใบสั่งซื้อใน FlowAccount",
+            "สร้าง EXP จาก PO ลงวันที่รับวางบิล เครดิต 30 วัน พร้อมแนบใบวางบิลและใบกำกับ",
+            "รองรับ 1 PO ส่งของหลายรอบ: ดูยอดที่ออก EXP แล้ว/คงเหลือ และเลือกจำนวนที่ส่งรอบนี้",
+            "กันสร้างซ้ำ: ถ้ามี EXP ยอดนั้นของ PO แล้วจะไม่สร้างใหม่ (แนบเอกสารเข้าใบเดิมได้)",
+        ],
+    },
     {
         "version": "4.7.1",
         "date": "30/11/2569",
@@ -10978,12 +10990,14 @@ class MainWindow(QMainWindow):
         self.tabs      = QTabWidget()
         self.queue_tab = QueueTab()
         self.stmt_tab  = StatementTab()
+        self.po_match_tab = PoMatchTab()
         self.slip_tab  = SlipMatchTab()
         self.log_tab   = LogTab(current_user=self.current_user)
 
         self.tabs.addTab(self.queue_tab, "📋  คิวจ่ายเงิน")
         self.tabs.addTab(self.stmt_tab,  "🏦  Statement Matching")
         self.tabs.addTab(self.slip_tab,  "✂️  ตัดบิล (จับคู่สลิป)")
+        self.tabs.addTab(self.po_match_tab, "🧾  PO Match (ใบวางบิล → EXP)")
         self.tabs.addTab(self.log_tab,   "📜  Log")
 
         # Dev Console — เฉพาะ dev mode (พับเก็บได้)
@@ -11029,6 +11043,7 @@ class MainWindow(QMainWindow):
         self.queue_tab.status_message.connect(self.status.showMessage)
         self.stmt_tab.matched_updated.connect(self.queue_tab.set_matched)
         self.slip_tab.status_message.connect(self.status.showMessage)
+        self.po_match_tab.status_message.connect(self.status.showMessage)
         # ส่งสถานะทุกแท็บเข้า Dev Console ด้วย
         if self.dev_console:
             for tab in (self.queue_tab, self.slip_tab):
@@ -11046,12 +11061,12 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
 
     def _on_tab_changed(self, idx: int):
-        # 0=คิวจ่ายเงิน 1=Statement 2=ตัดบิล 3=Log
-        if idx == 1:
+        w = self.tabs.widget(idx)       # เทียบตัวแท็บ ไม่ใช้เลขลำดับ (เพิ่มแท็บใหม่แล้วไม่เพี้ยน)
+        if w is self.stmt_tab:
             self.stmt_tab.set_expenses(self.queue_tab.get_expenses())
-        if idx == 2:
+        elif w is self.slip_tab:
             self.slip_tab.set_expenses(self.queue_tab.get_expenses())
-        if idx == 3:
+        elif w is getattr(self, "log_tab", None):
             self.log_tab.reload()
 
     def _on_company_switched(self):

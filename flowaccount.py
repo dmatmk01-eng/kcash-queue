@@ -548,3 +548,43 @@ def find_linked_po(exp: dict):
     if rser and str(rser).upper().startswith("PO"):
         return None, rser
     return None, None
+
+
+# ─────────── PO Match: รายละเอียด PO / สร้าง EXP ───────────
+
+def get_purchase_order_detail(api_key: str, secret_key: str, po_id) -> dict:
+    resp = _session.get(f"{BASE_URL}/purchases-orders/{po_id}",
+                        headers=_headers(api_key, secret_key), timeout=25)
+    if not resp.ok:
+        raise FlowAccountError(f"GET ใบสั่งซื้อไม่สำเร็จ: {resp.status_code} {resp.text[:160]}")
+    data = resp.json().get("data", {})
+    if isinstance(data, dict) and data.get("list"):
+        data = data["list"][0]
+    return data
+
+
+def get_expense_categories(api_key: str, secret_key: str) -> list:
+    """ผังหมวดค่าใช้จ่าย + รหัสบัญชีเดบิต/เครดิต"""
+    resp = _session.get(f"{BASE_URL}/expenses/categories/accounting",
+                        headers=_headers(api_key, secret_key), timeout=25)
+    if not resp.ok:
+        return []
+    return resp.json().get("data") or []
+
+
+def create_expense(api_key: str, secret_key: str, body: dict) -> dict:
+    """สร้างค่าใช้จ่าย (EXP) ใบใหม่ — POST /expenses
+    *** สร้างเอกสารจริงในบัญชี — ต้องให้ผู้ใช้ยืนยันก่อนเรียกเสมอ *** คืน data ของเอกสารที่สร้าง"""
+    resp = requests.post(f"{BASE_URL}/expenses", headers=_headers_json(api_key, secret_key),
+                         json=body, timeout=40)
+    if not resp.ok:
+        raise FlowAccountError(f"สร้าง EXP ไม่สำเร็จ: {resp.status_code} {resp.text[:300]}")
+    payload = resp.json()
+    if isinstance(payload, dict) and payload.get("status") is False:
+        raise FlowAccountError(f"สร้าง EXP ไม่สำเร็จ: {payload.get('message') or payload.get('code')}")
+    data = payload.get("data", payload) if isinstance(payload, dict) else {}
+    if isinstance(data, dict) and data.get("list"):
+        data = data["list"][0]
+    if not (isinstance(data, dict) and (data.get("recordId") or data.get("documentId"))):
+        raise FlowAccountError(f"สร้าง EXP แล้วไม่ได้เลขเอกสารกลับมา — ตรวจใน FlowAccount: {resp.text[:200]}")
+    return data
