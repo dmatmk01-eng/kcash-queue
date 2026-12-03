@@ -15,6 +15,8 @@
   (บริษัท, บจก., หจก., จำกัด, (มหาชน), สำนักงานใหญ่) ต้อง 'ตรงกันทั้งชื่อ' จึงเติมให้
 - ช่องที่มีหลายชื่อ (ขึ้นบรรทัดใหม่) ถือเป็นหลายชื่อของบัญชีเดียวกัน
 - ชื่อเดียวกันแต่คนละบัญชีในไฟล์ = กำกวม ไม่เติม
+- ชื่อบุคคล: ถ้าชื่อเต็มไม่ตรง ลองเทียบเฉพาะ 'ชื่อ + นามสกุล' (ไม่สนคำนำหน้า นาย/นางสาว/น.ส. และชื่อเล่นในวงเล็บ)
+  กับทั้งคอลัมน์ 'ชื่อบริษัท' และ 'ชื่อผู้รับเงิน' — ต้องตรงทั้งชื่อและนามสกุล และได้บัญชีเดียว
 - ชื่อที่แค่ 'คล้าย' ไม่เติม แต่รายงานให้ตรวจ
 """
 import json
@@ -55,6 +57,25 @@ def canon(name: str) -> str:
         t = t.replace(w, "")
     t = re.sub(r"[\s.,()\[\]\-_/]+", "", t)
     return t
+
+
+_COMPANY_MARKS = ("บริษัท", "บจก", "บมจ", "หจก", "ห้าง", "จำกัด", "ร้าน", "co.", "ltd")
+_TITLE = re.compile(r"^(?:นางสาว|น\.\s*ส\.|นาย|นาง|คุณ|(?:mrs|mr|miss|ms)(?:\.|\s))\s*")
+
+
+def person_key(name: str) -> str:
+    """คีย์ 'ชื่อ+นามสกุล' ของบุคคลธรรมดา ('' = ไม่ใช่ชื่อบุคคล หรือมีไม่ครบชื่อและนามสกุล)"""
+    t = (name or "").replace("\u200b", "").strip().lower()
+    if any(w in t for w in _COMPANY_MARKS):
+        return ""
+    if re.search(r"\(\s*(?:นาย|นาง|น\.\s*ส\.)", t):       # ในวงเล็บเป็นชื่อคนอื่น (เจ้าของบัญชี) ไม่ใช่ชื่อเล่น
+        return ""
+    t = re.sub(r"\([^()]*\)?", " ", t).strip()          # ชื่อเล่น/หมายเหตุในวงเล็บ
+    t = _TITLE.sub("", t)
+    words = [w for w in re.split(r"[\s.,\-_/]+", t) if w]
+    if len(words) < 2 or any(len(w) < 2 for w in words):
+        return ""
+    return "".join(words)
 
 
 def _path() -> str:
@@ -298,6 +319,15 @@ def _index(rows: list) -> dict:
     return idx
 
 
+def _person_index(rows: list) -> dict:
+    idx = {}
+    for r in rows:
+        names = re.split(r"[\r\n]+", r.get("company") or "") + re.split(r"[\r\n]+", r.get("payee") or "")
+        for k in {person_key(n) for n in names} - {""}:
+            idx.setdefault(k, []).append(r)
+    return idx
+
+
 def bank_code(bank: str):
     return BANKS.get((bank or "").strip().lower())
 
@@ -312,10 +342,11 @@ def resolve(names: list) -> dict:
     d = _read()
     rows = d.get("rows") or []
     idx = _index(rows)
+    people = _person_index(rows)
     out = {}
     for n in names:
         k = canon(n)
-        recs = idx.get(k) or []
+        recs = idx.get(k) or people.get(person_key(n)) or []
         if not recs:
             sim = [r for kk, rs in idx.items() if k and len(k) >= 4 and (k in kk or kk in k) for r in rs]
             out[n] = {"status": "similar" if sim else "none", "rec": sim[0] if sim else None}
