@@ -214,6 +214,24 @@ def _brand_name(exp: dict, assignments: dict = None) -> str:
     return get_brand(_exp_id(exp))
 
 
+def _export_queue_files(days: list, cfg: dict, base: str) -> str:
+    """สร้าง Excel + PDF ของคิว (ระหว่างนี้ดึงเลขบัญชีผู้รับจาก FlowAccount) → คืนข้อความเตือน ('' = ปกติ)"""
+    import payee_bank
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        items = [e for d in days for e in d["items"]]
+        payee_bank.prefetch(items)
+        build_bank_excel_multiday(days, cfg, base + ".xlsx")
+        build_bank_pdf_multiday(days, cfg, base + ".pdf")
+        failed = payee_bank.failed_count(items)
+    finally:
+        QApplication.restoreOverrideCursor()
+    if failed:
+        return (f"\n\n⚠️ ดึงเลขบัญชีจาก FlowAccount ไม่สำเร็จ {failed} ราย (ช่องเลขบัญชีเว้นว่าง) "
+                "— เช็คอินเทอร์เน็ตแล้ว Export ใหม่")
+    return ""
+
+
 # ──────────────────── Worker threads ────────────────────
 
 def _tag_brand(items, company):
@@ -2788,13 +2806,12 @@ class QueueHistoryDialog(QDialog):
                 base = base[:-len(ext)]
         cfg = load_config()
         try:
-            build_bank_excel_multiday(days, cfg, base + ".xlsx")
-            build_bank_pdf_multiday(days, cfg, base + ".pdf")
+            warn = _export_queue_files(days, cfg, base)
         except Exception as e:
             QMessageBox.critical(self, "❌ ผิดพลาด", f"บันทึกไฟล์ไม่สำเร็จ:\n{e}")
             return
         QMessageBox.information(self, "✅ สำเร็จ",
-            f"บันทึกประวัติคิวแล้ว:\n\n📊 {base}.xlsx\n📄 {base}.pdf")
+            f"บันทึกประวัติคิวแล้ว:\n\n📊 {base}.xlsx\n📄 {base}.pdf{warn}")
 
     def _export_history_link(self):
         r = self._selected_history()
@@ -5993,8 +6010,7 @@ class QueueTab(QWidget):
         pdf_path  = base + ".pdf"
 
         try:
-            build_bank_excel_multiday(days, cfg, xlsx_path)
-            build_bank_pdf_multiday(days, cfg, pdf_path)
+            warn = _export_queue_files(days, cfg, base)
         except Exception as e:
             QMessageBox.critical(self, "❌ ผิดพลาด", f"บันทึกไฟล์ไม่สำเร็จ:\n{e}")
             return
@@ -6003,7 +6019,7 @@ class QueueTab(QWidget):
         activity_log.log("Export", f"{len(exps)} รายการ • {n_days} วัน (Excel+PDF) → {os.path.basename(xlsx_path)}")
         QMessageBox.information(self, "✅ สำเร็จ",
             f"บันทึกแล้ว {len(exps)} รายการ • จัดคิว {n_days} วัน:\n\n"
-            f"📊 {xlsx_path}\n📄 {pdf_path}")
+            f"📊 {xlsx_path}\n📄 {pdf_path}{warn}")
 
     def _export_kbank(self):
         """ใส่รายการจ่ายของ 'วันที่เลือก' (ตามคิวที่จัดไว้) ลงเทมเพลต KBank Excel (.xlsm)"""
@@ -6718,14 +6734,13 @@ class POTab(QWidget):
         for ext in (".xlsx", ".pdf", ".csv"):
             if base.lower().endswith(ext): base = base[:-len(ext)]
         try:
-            build_bank_excel_multiday(days, cfg, base + ".xlsx")
-            build_bank_pdf_multiday(days, cfg, base + ".pdf")
+            warn = _export_queue_files(days, cfg, base)
         except Exception as e:
             QMessageBox.critical(self, "❌ ผิดพลาด", f"บันทึกไฟล์ไม่สำเร็จ:\n{e}")
             return
         QMessageBox.information(self, "✅ สำเร็จ",
             f"บันทึกแล้ว {len(exps)} ใบสั่งซื้อ • {len(days)} วัน:\n\n"
-            f"📊 {base}.xlsx\n📄 {base}.pdf")
+            f"📊 {base}.xlsx\n📄 {base}.pdf{warn}")
 
     def get_pos(self): return self._pos
 
@@ -10144,7 +10159,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "4.9"
+APP_VERSION = "4.9.1"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10277,14 +10292,14 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 
 CHANGELOG = [
     {
-        "version": "4.8.1",
-        "date": "02/12/2569",
-        "title": "PO Match: เลือกหมวดบัญชีของ EXP ได้เอง + ระบบแนะนำ",
+        "version": "4.9.1",
+        "date": "03/12/2569",
+        "title": "แก้เลขบัญชีผิดในไฟล์ Export คิว",
         "items": [
-            "เพิ่มคอลัมน์ 'หมวดบัญชี' ในตาราง PO Match: ถ้า PO/ประวัติบอกบัญชีได้ชัด ใส่ให้ ถ้าไม่ชัดให้เลือกเอง (ช่องแดง)",
-            "ปุ่มสลับรายการหมวด: ผังนักบัญชี (มีรหัส) เป็นค่าเริ่มต้น ⇄ ชื่อแบบธุรกิจ",
-            "ระบบเดาจากชื่อรายการ แสดงเป็น 'แนะนำ' ในรายการ (ไม่ใส่ให้เอง) และจำหมวดที่เลือกไว้ใช้รอบหน้า (แชร์ทุกเครื่อง)",
-            "แก้: PO ที่รายการไม่มีรหัสบัญชี สร้าง EXP ไม่ได้ — ตอนนี้เลือกหมวดเองได้",
+            "แก้: ช่อง 'เลขบัญชี' เคยหยิบตัวเลขในหมายเหตุ (เช่น เลขบิล) มาใส่เป็นเลขบัญชี — เลิกเดาแล้ว",
+            "ดึงเลขบัญชีจากหน้า 'บัญชีซัพพลายเออร์' ก่อน ถ้าไม่มีดึงจากข้อมูลธนาคารของผู้ติดต่อใน FlowAccount ถ้าไม่เจอเว้นว่าง",
+            "หน้าลิงก์แชร์คิวไม่เติมเลขบัญชีในช่องเลขบัญชี (ดูได้ในไฟล์ Excel / PDF)",
+            "ไฟล์ที่ Export ไว้ก่อนเวอร์ชันนี้ อย่าใช้เลขบัญชีในไฟล์ไปโอน ให้ Export ใหม่",
         ],
     },
     {

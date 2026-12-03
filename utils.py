@@ -40,6 +40,7 @@ def build_bank_csv(expenses: list, cfg: dict) -> str:
     """
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\r\n")
+    _prefetch_accounts(expenses)
 
     writer.writerow(["ลำดับ", "ชื่อผู้รับ", "เลขบัญชี", "จำนวนเงิน (บาท)", "วันครบกำหนด", "เลขที่เอกสาร", "หมายเหตุ"])
 
@@ -73,6 +74,7 @@ def build_bank_excel(expenses: list, cfg: dict, path: str) -> None:
     wb = Workbook()
     ws = wb.active
     ws.title = "Payment"
+    _prefetch_accounts(expenses)
 
     headers = ["ลำดับ", "ชื่อผู้รับ", "แบรนด์", "เลขบัญชี",
                "จำนวนเงิน (บาท)", "วันครบกำหนด", "เลขที่เอกสาร", "หมายเหตุ"]
@@ -407,6 +409,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
     from openpyxl.utils import get_column_letter
 
     wb = Workbook(); ws = wb.active; ws.title = "Payment"
+    _prefetch_accounts([e for d in days for e in d["items"]])
     try:
         ws.page_setup.orientation = "landscape"     # พิมพ์แนวนอน
         ws.page_setup.fitToWidth = 1
@@ -574,6 +577,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
     import os as _os
 
     # ลงทะเบียนฟอนต์ไทยจากระบบ
+    _prefetch_accounts([e for d in days for e in d["items"]])
     fname = "THSarabun"
     for fp in [r"C:\Windows\Fonts\tahoma.ttf", r"C:\Windows\Fonts\leelawui.ttf",
                r"C:\Windows\Fonts\angsau.ttf"]:
@@ -840,6 +844,11 @@ def build_simple_table_pdf(path: str, title: str, headers: list, rows: list) -> 
     doc.build([Paragraph(title, title_st), Spacer(1, 4), t])
 
 
+def _public_account(e: dict) -> str:
+    """ลิงก์แชร์เปิดได้จากภายนอก — ไม่เติมเลขบัญชีจากหน้าบัญชีซัพพลายเออร์/ผู้ติดต่อ"""
+    return str(e.get("contactBankAccount") or e.get("bankAccount") or e.get("bankAccountNumber") or "")
+
+
 def build_bank_html_multiday(days: list, cfg: dict) -> str:
     """สร้างหน้า HTML (เหมือน PDF) สำหรับเปิดในเบราว์เซอร์ — คืน HTML string"""
     import html as _html
@@ -942,7 +951,7 @@ a.lk:hover{text-decoration:underline;}
                     f"<td>{esc(_vendor_name(e))}</td>"
                     f"<td>{esc(_exp_project(e))}</td>"
                     f"<td class='amt'>{esc(fmt_amount(_amount(e)))}</td>"
-                    f"<td>{esc(_vendor_account(e))}</td>"
+                    f"<td>{esc(_public_account(e))}</td>"
                     f"<td>{esc(_exp_remark(e))}</td>"
                     f"<td class='ctr'>{link_html}</td>"
                     f"<td class='ctr'>{edit_html}</td>"
@@ -1041,30 +1050,20 @@ def _vendor_name(exp: dict) -> str:
 
 
 def _vendor_account(exp: dict) -> str:
-    """ดึงเลขบัญชีธนาคารผู้รับ — ไล่หาหลายทาง:
-    1) field ตรง (contactBankAccount ฯลฯ)
-    2) เลขบัญชีที่ระบบเคยจำจากสลิป (account_memory) ตามชื่อผู้จำหน่าย
-    3) ดึงเลขบัญชีจากข้อความ 'หมายเหตุ' (บัญชีมักพิมพ์ไว้ที่นี่)"""
-    direct = (exp.get("contactBankAccount") or exp.get("bankAccount")
-              or exp.get("bankAccountNumber") or "")
-    if direct:
-        return str(direct)
-    # 2) reverse lookup จากที่ระบบเรียนรู้เลขบัญชี (จากการตัดบิล/จับคู่สลิป)
+    """เลขบัญชีผู้รับ — จากหน้าบัญชีซัพพลายเออร์ / ผู้ติดต่อใน FlowAccount เท่านั้น (ดู payee_bank.py)"""
     try:
-        import account_memory
-        acct = account_memory.lookup_account_by_name(_vendor_name(exp))
-        if acct:
-            return acct
+        import payee_bank
+        return payee_bank.lookup(exp)
+    except Exception:
+        return ""
+
+
+def _prefetch_accounts(expenses: list) -> None:
+    try:
+        import payee_bank
+        payee_bank.prefetch(expenses)
     except Exception:
         pass
-    # 3) ดึงจากหมายเหตุ/โน้ต — เลขบัญชีมักถูกพิมพ์ไว้ (เช่น '035-110-2438', '409 052 0705')
-    text = " ".join(str(exp.get(k) or "") for k in
-                    ("_custom_remark", "remarks", "internalNotes", "note"))
-    for m in re.findall(r"\d[\d\s\-]{7,}\d", text):
-        digits = re.sub(r"\D", "", m)
-        if 9 <= len(digits) <= 13:            # เลขบัญชีไทยมัก 10 หลัก (กันเลขภาษี 13/โทร)
-            return re.sub(r"\s+", "", m).strip("-")
-    return ""
 
 
 def _exp_project(exp: dict) -> str:

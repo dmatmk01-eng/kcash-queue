@@ -14,7 +14,7 @@ a = Analysis(
     pathex=[],
     binaries=_ro_bins,
     datas=[('icon', 'icon'), ('ocr_models', 'ocr_models'), ('kbank', 'kbank')] + _ro_datas,
-    hiddenimports=['cloud_log', 'cloud_sync', 'queue_history', 'po_match', 'po_match_ui', 'po_accounts', 'kbank_template', 'supplier_accounts', 'supplier_accounts_ui', 'kbank_settings', 'expense_tiers', 'slip_ocr', 'onnxruntime', 'cv2',
+    hiddenimports=['cloud_log', 'cloud_sync', 'queue_history', 'po_match', 'po_match_ui', 'po_accounts', 'kbank_template', 'supplier_accounts', 'supplier_accounts_ui', 'kbank_settings', 'payee_bank', 'expense_tiers', 'slip_ocr', 'onnxruntime', 'cv2',
                    'shapely', 'pyclipper', 'omegaconf', 'colorlog', 'yaml'] + _ro_hidden,
     hookspath=[],
     hooksconfig={},
