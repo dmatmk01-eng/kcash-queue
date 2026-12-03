@@ -416,7 +416,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
     except Exception:
         pass
     headers = ["ลำดับ", "วันครบกำหนด", "แบรนด์", "เลขที่เอกสาร", "ชื่อผู้รับ",
-               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน (บาท)", "เลขบัญชี", "หมายเหตุ",
+               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน (บาท)", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
                "ลิงก์", "ลิงก์แก้ไขใบ"]
     AMT_COL = 7                                  # คอลัมน์ 'จำนวนเงิน'
     thin = Side(style="thin", color="CBD5E1")
@@ -501,7 +501,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
                     date_val = f"{date_val}\n{badge}"
                 row_vals = [seq, date_val,
                             _exp_brand(e), _doc_serial(e), _vendor_name(e),
-                            _exp_project(e), _amount(e), _vendor_account(e),
+                            _exp_project(e), _amount(e), _vendor_bank(e), _vendor_account(e),
                             _exp_remark(e), "", ""]
                 for col, val in enumerate(row_vals, 1):
                     cc = ws.cell(r, col, val)
@@ -558,8 +558,8 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
     cc.number_format = "#,##0.00"
     cc.alignment = Alignment(horizontal="right", vertical="center")
 
-    # ความกว้างคอลัมน์ (ตามลำดับใหม่ 11 คอลัมน์)
-    for col, w in enumerate([7, 14, 14, 18, 30, 30, 16, 20, 30, 14, 14], 1):
+    # ความกว้างคอลัมน์ (12 คอลัมน์)
+    for col, w in enumerate([7, 14, 14, 18, 30, 30, 16, 14, 20, 30, 14, 14], 1):
         ws.column_dimensions[get_column_letter(col)].width = w
     wb.save(path)
 
@@ -612,9 +612,9 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
              Spacer(1, 6)]
 
     headers = ["#", "วันครบกำหนด", "แบรนด์", "เลขที่เอกสาร", "ชื่อผู้รับ",
-               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "เลขบัญชี", "หมายเหตุ",
+               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
                "ลิงก์", "แก้ไขใบ"]
-    col_w = [8*mm, 20*mm, 20*mm, 24*mm, 44*mm, 44*mm, 22*mm, 26*mm, 33*mm, 15*mm, 15*mm]
+    col_w = [8*mm, 20*mm, 20*mm, 24*mm, 36*mm, 38*mm, 22*mm, 18*mm, 26*mm, 29*mm, 15*mm, 15*mm]
     # ให้เลขลำดับอยู่กึ่งกลาง ไม่ตัดบรรทัด (เลข 2 หลักขึ้นไปอยู่บรรทัดเดียว)
     num_st = ParagraphStyle("num", parent=cell_st, alignment=1)
     grand = 0.0
@@ -703,6 +703,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
                     Paragraph(_vendor_name(e), cell_st),
                     Paragraph(_exp_project(e), cell_st),
                     Paragraph(fmt_amount(_amount(e)), cellr_st),
+                    Paragraph(_vendor_bank(e), cell_st),
                     Paragraph(_vendor_account(e), cell_st),
                     Paragraph(_exp_remark(e), cell_st),
                     link_para,
@@ -710,7 +711,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
                 ])
         last_row = len(data)
         data.append([Paragraph("รวมวันนี้", cellr_st), "", "", "", "", "",
-                     Paragraph(fmt_amount(day_total), cellr_st), "", "", "", ""])
+                     Paragraph(fmt_amount(day_total), cellr_st), "", "", "", "", ""])
         style_cmds.append(("SPAN", (0, last_row), (5, last_row)))
         style_cmds.append(("BACKGROUND", (0, last_row), (-1, last_row), colors.HexColor("#f1f5f9")))
         t = Table(data, colWidths=col_w, repeatRows=1)
@@ -856,8 +857,9 @@ def build_bank_html_multiday(days: list, cfg: dict) -> str:
     thai = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
     company = _html.escape(cfg.get("company_name", ""))
     headers = ["#", "วันครบกำหนด", "แบรนด์", "เลขที่เอกสาร", "ชื่อผู้รับ",
-               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "เลขบัญชี", "หมายเหตุ",
+               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
                "ลิงก์", "ลิงก์แก้ไขใบ"]
+    _prefetch_accounts([e for d in days for e in d["items"]])
 
     def esc(x):
         return _html.escape(str(x or ""))
@@ -951,6 +953,7 @@ a.lk:hover{text-decoration:underline;}
                     f"<td>{esc(_vendor_name(e))}</td>"
                     f"<td>{esc(_exp_project(e))}</td>"
                     f"<td class='amt'>{esc(fmt_amount(_amount(e)))}</td>"
+                    f"<td>{esc(_vendor_bank(e))}</td>"
                     f"<td>{esc(_public_account(e))}</td>"
                     f"<td>{esc(_exp_remark(e))}</td>"
                     f"<td class='ctr'>{link_html}</td>"
@@ -958,7 +961,7 @@ a.lk:hover{text-decoration:underline;}
                     "</tr>")
         parts.append(
             f"<tr class='daytotal'><td colspan='6' style='text-align:right'>รวมวันที่ {di}</td>"
-            f"<td class='amt'>{esc(fmt_amount(day_total))}</td><td colspan='4'></td></tr>")
+            f"<td class='amt'>{esc(fmt_amount(day_total))}</td><td colspan='5'></td></tr>")
         parts.append("</tbody></table>")
 
     n_items = sum(len(d["items"]) for d in days)
@@ -1054,6 +1057,15 @@ def _vendor_account(exp: dict) -> str:
     try:
         import payee_bank
         return payee_bank.lookup(exp)
+    except Exception:
+        return ""
+
+
+def _vendor_bank(exp: dict) -> str:
+    """ธนาคารของบัญชีผู้รับ (ดู payee_bank.py)"""
+    try:
+        import payee_bank
+        return payee_bank.lookup_bank(exp)
     except Exception:
         return ""
 

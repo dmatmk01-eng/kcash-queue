@@ -10159,7 +10159,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "4.9.2"
+APP_VERSION = "4.9.3"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10291,6 +10291,15 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 """
 
 CHANGELOG = [
+    {
+        "version": "4.9.3",
+        "date": "03/12/2569",
+        "title": "เพิ่มคอลัมน์ธนาคารในคิวจ่าย",
+        "items": [
+            "ไฟล์ Export คิว (Excel / PDF) และหน้าแชร์ลิงก์ มีคอลัมน์ 'ธนาคาร' อยู่หน้าเลขบัญชี",
+            "ธนาคารดึงจากแหล่งเดียวกับเลขบัญชี: หน้า 'บัญชีซัพพลายเออร์' ก่อน แล้วค่อยผู้ติดต่อใน FlowAccount",
+        ],
+    },
     {
         "version": "4.9.2",
         "date": "03/12/2569",
