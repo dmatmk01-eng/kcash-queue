@@ -7,6 +7,8 @@ import re
 from datetime import date, datetime, timedelta as _td
 from difflib import SequenceMatcher
 
+import doc_currency
+
 
 # ───────────────────── date helpers ─────────────────────
 
@@ -230,7 +232,7 @@ def distribute_into_days(expenses: list, limit: float, start=None) -> list:
     while remaining:
         day, total, rest = [], 0.0, []
         for e in remaining:
-            amt = _amount(e)
+            amt = _baht(e)
             if limit > 0 and day and (total + amt) > limit:
                 rest.append(e)
                 continue
@@ -269,7 +271,7 @@ def distribute_tiered(expenses: list, normal_limit: float,
     """
     from expense_tiers import classify_expenses, TIER_NORMAL, TIER_SMALL, TIER_URGENT
 
-    classified = classify_expenses(expenses, amount_fn=_amount)
+    classified = classify_expenses(expenses, amount_fn=_baht)
 
     normal_groups = distribute_into_days(classified[TIER_NORMAL], normal_limit, start)
 
@@ -292,7 +294,7 @@ def distribute_tiered(expenses: list, normal_limit: float,
         while u_remaining:
             day_items, total, rest = [], 0.0, []
             for e in u_remaining:
-                amt = _amount(e)
+                amt = _baht(e)
                 if u_limit > 0 and day_items and (total + amt) > u_limit:
                     rest.append(e)
                     continue
@@ -363,11 +365,11 @@ def _tier_summary(items: list) -> str:
     normal, small, urgent = _group_by_tier(items)
     parts = []
     if normal:
-        parts.append(f"ปกติ {len(normal)} รายการ {fmt_amount(sum(_amount(e) for e in normal))}")
+        parts.append(f"ปกติ {len(normal)} รายการ {fmt_amount(sum(_baht(e) for e in normal))}")
     if small:
-        parts.append(f"ย่อย {len(small)} รายการ {fmt_amount(sum(_amount(e) for e in small))}")
+        parts.append(f"ย่อย {len(small)} รายการ {fmt_amount(sum(_baht(e) for e in small))}")
     if urgent:
-        parts.append(f"ด่วน {len(urgent)} รายการ {fmt_amount(sum(_amount(e) for e in urgent))}")
+        parts.append(f"ด่วน {len(urgent)} รายการ {fmt_amount(sum(_baht(e) for e in urgent))}")
     return " | ".join(parts)
 
 
@@ -390,7 +392,7 @@ def _tier_badge(e: dict) -> str:
         return "🔴 รายการด่วน"
     try:
         import expense_tiers
-        amt = _amount(e)
+        amt = _baht(e)
         tier = expense_tiers.get_tier(
             str(e.get("recordId") or e.get("documentId") or e.get("id") or ""), amt)
         if tier == expense_tiers.TIER_SMALL:
@@ -416,7 +418,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
     except Exception:
         pass
     headers = ["ลำดับ", "วันครบกำหนด", "แบรนด์", "เลขที่เอกสาร", "ชื่อผู้รับ",
-               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน (บาท)", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
+               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "สกุลเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
                "ลิงก์", "ลิงก์แก้ไขใบ"]
     AMT_COL = 7                                  # คอลัมน์ 'จำนวนเงิน'
     thin = Side(style="thin", color="CBD5E1")
@@ -437,7 +439,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
         items = day["items"]
         if not items:
             continue
-        day_total = sum(_amount(e) for e in items)
+        day_total = sum(_baht(e) for e in items)
         grand += day_total
         d = day["date"]
         tier_info = _tier_summary(items)
@@ -466,19 +468,19 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
         tier_groups = []
         if t_normal:
             if has_multi:
-                n_total = sum(_amount(e) for e in t_normal)
+                n_total = sum(_baht(e) for e in t_normal)
                 tier_groups.append(("🟢 รายการปกติ", t_normal,
                     f"🟢 รายการปกติ — {len(t_normal)} รายการ • {fmt_amount(n_total)} บาท",
                     ("DCFCE7", "15803D")))
             else:
                 tier_groups.append(("", t_normal, None, None))
         if t_small:
-            s_total = sum(_amount(e) for e in t_small)
+            s_total = sum(_baht(e) for e in t_small)
             tier_groups.append(("🔵 รายการย่อย", t_small,
                 f"🔵 รายการย่อย — {len(t_small)} รายการ • {fmt_amount(s_total)} บาท",
                 ("DBEAFE", "1D4ED8")))
         if t_urgent:
-            u_total = sum(_amount(e) for e in t_urgent)
+            u_total = sum(_baht(e) for e in t_urgent)
             tier_groups.append(("🔴 รายการด่วน", t_urgent,
                 f"🔴 รายการด่วน — {len(t_urgent)} รายการ • {fmt_amount(u_total)} บาท",
                 ("FEE2E2", "DC2626")))
@@ -501,7 +503,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
                     date_val = f"{date_val}\n{badge}"
                 row_vals = [seq, date_val,
                             _exp_brand(e), _doc_serial(e), _vendor_name(e),
-                            _exp_project(e), _amount(e), _vendor_bank(e), _vendor_account(e),
+                            _exp_project(e), _amount(e), _currency_cell(e), _vendor_bank(e), _vendor_account(e),
                             _exp_remark(e), "", ""]
                 for col, val in enumerate(row_vals, 1):
                     cc = ws.cell(r, col, val)
@@ -558,8 +560,18 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
     cc.number_format = "#,##0.00"
     cc.alignment = Alignment(horizontal="right", vertical="center")
 
-    # ความกว้างคอลัมน์ (12 คอลัมน์)
-    for col, w in enumerate([7, 14, 14, 18, 30, 30, 16, 14, 20, 30, 14, 14], 1):
+    # เตือนเมื่อมีรายการต่างสกุลเงิน
+    warn = doc_currency.warning([e for d in days for e in d["items"]], _amount)
+    if warn:
+        r += 1
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=len(headers))
+        cc = ws.cell(r, 1, warn)
+        cc.font = Font(name="Tahoma", size=11, bold=True, color="DC2626")
+        cc.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.row_dimensions[r].height = 18 * (warn.count("\n") + 1)
+
+    # ความกว้างคอลัมน์ (13 คอลัมน์)
+    for col, w in enumerate([7, 14, 14, 18, 30, 30, 16, 18, 14, 20, 30, 14, 14], 1):
         ws.column_dimensions[get_column_letter(col)].width = w
     wb.save(path)
 
@@ -612,9 +624,9 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
              Spacer(1, 6)]
 
     headers = ["#", "วันครบกำหนด", "แบรนด์", "เลขที่เอกสาร", "ชื่อผู้รับ",
-               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
+               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "สกุลเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
                "ลิงก์", "แก้ไขใบ"]
-    col_w = [8*mm, 20*mm, 20*mm, 24*mm, 36*mm, 38*mm, 22*mm, 18*mm, 26*mm, 29*mm, 15*mm, 15*mm]
+    col_w = [8*mm, 20*mm, 17*mm, 24*mm, 32*mm, 32*mm, 22*mm, 18*mm, 18*mm, 26*mm, 24*mm, 15*mm, 15*mm]
     # ให้เลขลำดับอยู่กึ่งกลาง ไม่ตัดบรรทัด (เลข 2 หลักขึ้นไปอยู่บรรทัดเดียว)
     num_st = ParagraphStyle("num", parent=cell_st, alignment=1)
     grand = 0.0
@@ -626,7 +638,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
         items = day["items"]
         if not items:
             continue
-        day_total = sum(_amount(e) for e in items)
+        day_total = sum(_baht(e) for e in items)
         grand += day_total
         d = day["date"]
         tier_info = _tier_summary(items)
@@ -656,19 +668,19 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
         tier_groups = []
         if t_normal:
             if has_multi:
-                n_total = sum(_amount(e) for e in t_normal)
+                n_total = sum(_baht(e) for e in t_normal)
                 tier_groups.append(("🟢 รายการปกติ", t_normal,
                     f"🟢 รายการปกติ — {len(t_normal)} รายการ • {fmt_amount(n_total)} บาท",
                     "#15803d"))
             else:
                 tier_groups.append(("", t_normal, None, None))
         if t_small:
-            s_total = sum(_amount(e) for e in t_small)
+            s_total = sum(_baht(e) for e in t_small)
             tier_groups.append(("🔵 รายการย่อย", t_small,
                 f"🔵 รายการย่อย — {len(t_small)} รายการ • {fmt_amount(s_total)} บาท",
                 "#1d4ed8"))
         if t_urgent:
-            u_total = sum(_amount(e) for e in t_urgent)
+            u_total = sum(_baht(e) for e in t_urgent)
             tier_groups.append(("🔴 รายการด่วน", t_urgent,
                 f"🔴 รายการด่วน — {len(t_urgent)} รายการ • {fmt_amount(u_total)} บาท",
                 "#dc2626"))
@@ -703,6 +715,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
                     Paragraph(_vendor_name(e), cell_st),
                     Paragraph(_exp_project(e), cell_st),
                     Paragraph(fmt_amount(_amount(e)), cellr_st),
+                    Paragraph(_currency_pdf(e), cell_st),
                     Paragraph(_vendor_bank(e), cell_st),
                     Paragraph(_vendor_account(e), cell_st),
                     Paragraph(_exp_remark(e), cell_st),
@@ -711,7 +724,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
                 ])
         last_row = len(data)
         data.append([Paragraph("รวมวันนี้", cellr_st), "", "", "", "", "",
-                     Paragraph(fmt_amount(day_total), cellr_st), "", "", "", "", ""])
+                     Paragraph(fmt_amount(day_total), cellr_st), "", "", "", "", "", ""])
         style_cmds.append(("SPAN", (0, last_row), (5, last_row)))
         style_cmds.append(("BACKGROUND", (0, last_row), (-1, last_row), colors.HexColor("#f1f5f9")))
         t = Table(data, colWidths=col_w, repeatRows=1)
@@ -722,6 +735,10 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
     elems.append(Paragraph(
         f"รวมทั้งหมด {sum(len(d['items']) for d in days)} รายการ  •  "
         f"{fmt_amount(grand)} บาท", title_st))
+    warn = doc_currency.warning([e for d in days for e in d["items"]], _amount)
+    if warn:
+        elems.append(Paragraph(warn.replace("⚠", "(!)").replace("\n", "<br/>"), ParagraphStyle(
+            "warn", parent=cell_st, fontSize=11, textColor=colors.HexColor("#dc2626"))))
     doc.build(elems)
 
 
@@ -857,7 +874,7 @@ def build_bank_html_multiday(days: list, cfg: dict) -> str:
     thai = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
     company = _html.escape(cfg.get("company_name", ""))
     headers = ["#", "วันครบกำหนด", "แบรนด์", "เลขที่เอกสาร", "ชื่อผู้รับ",
-               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
+               "ชื่อโปรเจ็ค/รายละเอียด", "จำนวนเงิน", "สกุลเงิน", "ธนาคาร", "เลขบัญชี", "หมายเหตุ",
                "ลิงก์", "ลิงก์แก้ไขใบ"]
     _prefetch_accounts([e for d in days for e in d["items"]])
 
@@ -903,7 +920,7 @@ a.lk:hover{text-decoration:underline;}
         items = day["items"]
         if not items:
             continue
-        day_total = sum(_amount(e) for e in items)
+        day_total = sum(_baht(e) for e in items)
         grand += day_total
         d = day["date"]
         tier_info = _tier_summary(items)
@@ -925,7 +942,7 @@ a.lk:hover{text-decoration:underline;}
             if not group:
                 continue
             if label:
-                grp_total = sum(_amount(e) for e in group)
+                grp_total = sum(_baht(e) for e in group)
                 parts.append(
                     f"<tr><td colspan='{ncols}' style='background:{bg_color};"
                     f"font-weight:700;font-style:italic;padding:6px 14px;'>"
@@ -953,6 +970,7 @@ a.lk:hover{text-decoration:underline;}
                     f"<td>{esc(_vendor_name(e))}</td>"
                     f"<td>{esc(_exp_project(e))}</td>"
                     f"<td class='amt'>{esc(fmt_amount(_amount(e)))}</td>"
+                    f"<td>{_currency_html(e, esc)}</td>"
                     f"<td>{esc(_vendor_bank(e))}</td>"
                     f"<td>{esc(_public_account(e))}</td>"
                     f"<td>{esc(_exp_remark(e))}</td>"
@@ -961,13 +979,16 @@ a.lk:hover{text-decoration:underline;}
                     "</tr>")
         parts.append(
             f"<tr class='daytotal'><td colspan='6' style='text-align:right'>รวมวันที่ {di}</td>"
-            f"<td class='amt'>{esc(fmt_amount(day_total))}</td><td colspan='5'></td></tr>")
+            f"<td class='amt'>{esc(fmt_amount(day_total))}</td><td colspan='6'></td></tr>")
         parts.append("</tbody></table>")
 
     n_items = sum(len(d["items"]) for d in days)
     n_days = len([d for d in days if d["items"]])
     parts.append(f"<div class='grand'>รวมทั้งหมด {n_items} รายการ ({n_days} วัน) &nbsp;•&nbsp; "
                  f"{esc(fmt_amount(grand))} บาท</div>")
+    warn = doc_currency.warning([e for d in days for e in d["items"]], _amount)
+    if warn:
+        parts.append(f"<div style='margin-top:8px;color:#dc2626;font-weight:700;white-space:pre-line'>{esc(warn)}</div>")
     parts.append("</div></body></html>")
     return "".join(parts)
 
@@ -1076,6 +1097,10 @@ def _prefetch_accounts(expenses: list) -> None:
         payee_bank.prefetch(expenses)
     except Exception:
         pass
+    try:
+        doc_currency.prefetch(expenses)
+    except Exception:
+        pass
 
 
 def _exp_project(exp: dict) -> str:
@@ -1091,6 +1116,29 @@ def _exp_project(exp: dict) -> str:
         detail = str(exp.get("_detail") or exp.get("detail") or "").strip()
     parts = [p for p in (proj, detail) if p]
     return " / ".join(parts)
+
+
+def _currency_cell(e: dict) -> str:
+    """สกุลเงิน + เรตในวงเล็บบรรทัดล่าง (Excel)"""
+    rate = doc_currency.rate_text(e)
+    return doc_currency.label(e) + (f"\n({rate})" if rate else "")
+
+
+def _currency_pdf(e: dict) -> str:
+    rate = doc_currency.rate_text(e)
+    text = doc_currency.label(e).replace("⚠", "(!)")
+    return text + (f"<br/><font size='6' color='#64748b'>({rate})</font>" if rate else "")
+
+
+def _currency_html(e: dict, esc) -> str:
+    rate = doc_currency.rate_text(e)
+    small = f"<br><span style='font-size:11px;color:#64748b'>({esc(rate)})</span>" if rate else ""
+    return esc(doc_currency.label(e)) + small
+
+
+def _baht(exp: dict) -> float:
+    """ยอดเป็นบาท — ใช้กับยอดรวมและวงเงินต่อวัน"""
+    return doc_currency.baht(exp, _amount(exp))
 
 
 def _amount(exp: dict) -> float:
@@ -1123,11 +1171,11 @@ def build_line_message(paid_expenses: list, payment_date: str, cfg: dict) -> str
     total = 0.0
     for exp in paid_expenses:
         amt = _amount(exp)
-        total += amt
+        total += _baht(exp)
         vendor = _vendor_name(exp) or "(ไม่ระบุ)"
         doc_no = _doc_serial(exp)
         due = fmt_date(exp.get("dueDate") or exp.get("due_date") or "")
-        lines.append(f"• {vendor}  |  {fmt_amount(amt)} บาท  |  ครบ {due}  |  #{doc_no}")
+        lines.append(f"• {vendor}  |  {fmt_amount(amt)}{doc_currency.suffix(exp) or ' บาท'}  |  ครบ {due}  |  #{doc_no}")
 
     lines += [
         "",
