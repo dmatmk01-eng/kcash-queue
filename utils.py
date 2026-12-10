@@ -232,7 +232,7 @@ def distribute_into_days(expenses: list, limit: float, start=None) -> list:
     while remaining:
         day, total, rest = [], 0.0, []
         for e in remaining:
-            amt = _baht(e)
+            amt = _amount(e)
             if limit > 0 and day and (total + amt) > limit:
                 rest.append(e)
                 continue
@@ -271,7 +271,7 @@ def distribute_tiered(expenses: list, normal_limit: float,
     """
     from expense_tiers import classify_expenses, TIER_NORMAL, TIER_SMALL, TIER_URGENT
 
-    classified = classify_expenses(expenses, amount_fn=_baht)
+    classified = classify_expenses(expenses, amount_fn=_amount)
 
     normal_groups = distribute_into_days(classified[TIER_NORMAL], normal_limit, start)
 
@@ -294,7 +294,7 @@ def distribute_tiered(expenses: list, normal_limit: float,
         while u_remaining:
             day_items, total, rest = [], 0.0, []
             for e in u_remaining:
-                amt = _baht(e)
+                amt = _amount(e)
                 if u_limit > 0 and day_items and (total + amt) > u_limit:
                     rest.append(e)
                     continue
@@ -392,7 +392,7 @@ def _tier_badge(e: dict) -> str:
         return "🔴 รายการด่วน"
     try:
         import expense_tiers
-        amt = _baht(e)
+        amt = _amount(e)
         tier = expense_tiers.get_tier(
             str(e.get("recordId") or e.get("documentId") or e.get("id") or ""), amt)
         if tier == expense_tiers.TIER_SMALL:
@@ -503,7 +503,7 @@ def build_bank_excel_multiday(days: list, cfg: dict, path: str) -> None:
                     date_val = f"{date_val}\n{badge}"
                 row_vals = [seq, date_val,
                             _exp_brand(e), _doc_serial(e), _vendor_name(e),
-                            _exp_project(e), _amount(e), _currency_cell(e), _vendor_bank(e), _vendor_account(e),
+                            _exp_project(e), _amount(e), doc_currency.label(e), _vendor_bank(e), _vendor_account(e),
                             _exp_remark(e), "", ""]
                 for col, val in enumerate(row_vals, 1):
                     cc = ws.cell(r, col, val)
@@ -715,7 +715,7 @@ def build_bank_pdf_multiday(days: list, cfg: dict, path: str) -> None:
                     Paragraph(_vendor_name(e), cell_st),
                     Paragraph(_exp_project(e), cell_st),
                     Paragraph(fmt_amount(_amount(e)), cellr_st),
-                    Paragraph(_currency_pdf(e), cell_st),
+                    Paragraph(doc_currency.label(e).replace("⚠", "(!)"), cell_st),
                     Paragraph(_vendor_bank(e), cell_st),
                     Paragraph(_vendor_account(e), cell_st),
                     Paragraph(_exp_remark(e), cell_st),
@@ -970,7 +970,7 @@ a.lk:hover{text-decoration:underline;}
                     f"<td>{esc(_vendor_name(e))}</td>"
                     f"<td>{esc(_exp_project(e))}</td>"
                     f"<td class='amt'>{esc(fmt_amount(_amount(e)))}</td>"
-                    f"<td>{_currency_html(e, esc)}</td>"
+                    f"<td>{esc(doc_currency.label(e))}</td>"
                     f"<td>{esc(_vendor_bank(e))}</td>"
                     f"<td>{esc(_public_account(e))}</td>"
                     f"<td>{esc(_exp_remark(e))}</td>"
@@ -1118,27 +1118,9 @@ def _exp_project(exp: dict) -> str:
     return " / ".join(parts)
 
 
-def _currency_cell(e: dict) -> str:
-    """สกุลเงิน + เรตในวงเล็บบรรทัดล่าง (Excel)"""
-    rate = doc_currency.rate_text(e)
-    return doc_currency.label(e) + (f"\n({rate})" if rate else "")
-
-
-def _currency_pdf(e: dict) -> str:
-    rate = doc_currency.rate_text(e)
-    text = doc_currency.label(e).replace("⚠", "(!)")
-    return text + (f"<br/><font size='6' color='#64748b'>({rate})</font>" if rate else "")
-
-
-def _currency_html(e: dict, esc) -> str:
-    rate = doc_currency.rate_text(e)
-    small = f"<br><span style='font-size:11px;color:#64748b'>({esc(rate)})</span>" if rate else ""
-    return esc(doc_currency.label(e)) + small
-
-
 def _baht(exp: dict) -> float:
-    """ยอดเป็นบาท — ใช้กับยอดรวมและวงเงินต่อวัน"""
-    return doc_currency.baht(exp, _amount(exp))
+    """ยอดที่นับในยอดรวมเงินบาท — ใบเงินต่างประเทศไม่นับ (ไม่มีการแปลงค่า)"""
+    return _amount(exp) if doc_currency.is_baht(exp) else 0.0
 
 
 def _amount(exp: dict) -> float:

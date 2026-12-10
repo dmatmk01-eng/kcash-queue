@@ -27,6 +27,7 @@ from PyQt6.QtGui import (
     QColor, QFont, QAction, QBrush, QPalette, QIcon, QPixmap, QPainter, QPen,
     QPainterPath, QDesktopServices,
 )
+from PyQt6.QtWidgets import QProgressDialog
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QTableWidget, QTableWidgetItem, QCheckBox, QPushButton,
@@ -45,7 +46,6 @@ from flowaccount import (FlowAccountError, get_all_expenses, mark_expense_paid,
                           delete_expense, delete_document, set_purchase_order_status,
                           find_linked_po, PO_STATUS_APPROVED)
 import doc_currency
-import fx_rates
 from utils import (build_bank_csv, build_bank_excel, build_line_message,
                    parse_statement_csv, match_statements, fmt_date, fmt_amount, today_str,
                    distribute_into_days, build_bank_excel_multiday, build_bank_pdf_multiday,
@@ -164,8 +164,8 @@ def _amount(exp: dict) -> float:
 
 
 def _baht(exp: dict) -> float:
-    """ยอดเป็นบาท (ใบต่างสกุลเงินแปลงตามเรตในใบ) — ใช้กับยอดรวมและวงเงินต่อวัน"""
-    return doc_currency.baht(exp, _amount(exp))
+    """ยอดที่นับในยอดรวมเงินบาท — ใบเงินต่างประเทศไม่นับ (ไม่มีการแปลงค่า)"""
+    return _amount(exp) if doc_currency.is_baht(exp) else 0.0
 
 
 def _money(exp: dict) -> str:
@@ -173,40 +173,48 @@ def _money(exp: dict) -> str:
     return fmt_amount(_amount(exp)) + doc_currency.suffix(exp)
 
 
-def refresh_rate_locks():
-    """เรตที่ล็อกไว้ของใบที่จัดคิวไปแล้ว — เอาจากประวัติคิว (รายการใหม่สุดของแต่ละใบ)"""
-    try:
-        locks = {}
-        for record in queue_history.load():                 # ใหม่ → เก่า
-            for item in record.get("items") or []:
-                if item.get("fx"):
-                    locks.setdefault((item.get("brand") or "", item.get("doc") or ""), item["fx"])
-        doc_currency.set_locks(locks)
-    except Exception:
-        pass
-
-
-def _ensure_currency(items: list):
-    """ก่อนจัดคิว: อ่านสกุลเงินของใบที่ยังไม่เคยอ่าน ให้วงเงินคิดเป็นบาทถูกต้อง"""
-    if not any(doc_currency.unread(e) for e in items):
+def _read_currency(items: list, parent=None, everything: bool = False):
+    """อ่านสกุลเงินของใบที่ยังไม่เคยอ่านก่อนจัดคิว/Export — มีแถบความคืบหน้า หน้าจอไม่นิ่ง"""
+    todo = [e for e in items if doc_currency.unread(e, everything)]
+    if not todo:
         return
-    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-    try:
-        doc_currency.prefetch(items)
-    except Exception:
-        pass
-    finally:
-        QApplication.restoreOverrideCursor()
+    box = QProgressDialog(f"กำลังอ่านสกุลเงินของใบ {len(todo)} ใบ (ครั้งแรกครั้งเดียว)...",
+                          None, 0, len(todo), parent or QApplication.activeWindow())
+    box.setWindowTitle("อ่านสกุลเงิน")
+    box.setWindowModality(Qt.WindowModality.ApplicationModal)
+    box.setMinimumDuration(0)
+    box.setValue(0)
+    box.show()
+    done = [0]
+
+    def run():
+        dead = 0
+        for i in range(0, len(todo), 3):
+            chunk = todo[i:i + 3]
+            try:
+                dead = dead + 1 if doc_currency.prefetch(chunk, everything) == len(chunk) else 0
+            except Exception:
+                dead += 1
+            done[0] = i + len(chunk)
+            if dead >= 2:                               # เน็ต/ระบบล่ม — ไม่รอต่อ
+                break
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    while worker.is_alive():
+        box.setValue(min(done[0], len(todo) - 1))
+        QApplication.processEvents()
+        worker.join(0.05)
+    box.close()
 
 
 class CurrencyReader(QObject):
     """อ่านสกุลเงินเบื้องหลัง (daemon thread — ปิดโปรแกรมได้เลยไม่ต้องรอ)"""
     progress = pyqtSignal()
 
-    def __init__(self, items, parent=None, rates=()):
+    def __init__(self, items, parent=None):
         super().__init__(parent)
         self._items = list(items)
-        self._rates = list(rates)       # สกุลที่ต้องดึงเรตใหม่
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -216,14 +224,6 @@ class CurrencyReader(QObject):
         return self._thread.is_alive()
 
     def _run(self):
-        if self._rates:
-            try:
-                fx_rates.refresh(self._rates)
-                self.progress.emit()
-            except RuntimeError:
-                return
-            except Exception:
-                pass
         for i in range(0, len(self._items), 20):
             try:
                 doc_currency.prefetch(self._items[i:i + 20])
@@ -292,12 +292,11 @@ def _export_queue_files(days: list, cfg: dict, base: str) -> str:
     """สร้าง Excel + PDF ของคิว (ระหว่างนี้ดึงเลขบัญชีผู้รับจาก FlowAccount) → คืนข้อความเตือน ('' = ปกติ)"""
     import payee_bank
     import doc_currency
-    refresh_rate_locks()
+    _read_currency([e for d in days for e in d["items"]])
     QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
     try:
         items = [e for d in days for e in d["items"]]
         payee_bank.prefetch(items)
-        doc_currency.prefetch(items)
         build_bank_excel_multiday(days, cfg, base + ".xlsx")
         build_bank_pdf_multiday(days, cfg, base + ".pdf")
         failed = payee_bank.failed_count(items)
@@ -943,6 +942,9 @@ class QueuePlanDialog(QDialog):
         self._fresh_plan = False   # True = ยังไม่มีคิวที่บันทึกไว้ (เพิ่งกระจายใหม่)
         self._baseline = None      # สภาพคิวตอนเปิด/บันทึกล่าสุด — ใช้เช็คว่ามีการแก้ไหม
 
+        # อ่านสกุลเงินก่อนจัด — การแยกย่อย/ด่วนและวงเงินคิดเป็นบาท
+        _read_currency(list(candidates) + [e for g in (preset_days or []) for e in g], parent)
+
         if preset_days is not None:
             # โหมดแก้ไขจากประวัติ — ใช้การจัดเรียง/วันที่ตามที่ส่งมา (ไม่โหลดแผนปัจจุบัน)
             self._days = [list(g) for g in preset_days if g] or [[]]
@@ -1211,7 +1213,7 @@ class QueuePlanDialog(QDialog):
     @staticmethod
     def _tag_tier(e):
         """ติดป้าย ย่อย/ด่วน ตามประเภทของบิล"""
-        tier = expense_tiers.get_tier(_exp_id(e), _baht(e), _vendor(e))
+        tier = expense_tiers.get_tier(_exp_id(e), _amount(e), _vendor(e))
         if tier == expense_tiers.TIER_URGENT:
             e["_tier_tag"] = "รายการด่วน"
         elif tier == expense_tiers.TIER_SMALL:
@@ -1293,10 +1295,10 @@ class QueuePlanDialog(QDialog):
             ordered = _sort_persons_first(items)
             remaining = []
             for e in ordered:
-                amt = _baht(e)
+                amt = _amount(e)
                 placed = False
                 for di, grp in enumerate(self._days):
-                    tier_total = sum(_baht(x) for x in grp if x.get("_tier_tag") == tag)
+                    tier_total = sum(_amount(x) for x in grp if x.get("_tier_tag") == tag)
                     if tier_total + amt <= daily_limit:
                         e["_tier_tag"] = tag
                         grp.append(e)
@@ -1335,7 +1337,7 @@ class QueuePlanDialog(QDialog):
         self._fresh_plan = not (saved and saved.get("days"))
         if self._fresh_plan:
             # ไม่มี saved plan → แยก tier ก่อนแล้วจัดเฉพาะ normal
-            classified = expense_tiers.classify_expenses(candidates, amount_fn=_baht, vendor_fn=_vendor)
+            classified = expense_tiers.classify_expenses(candidates, amount_fn=_amount, vendor_fn=_vendor)
             self._small_items = classified.get("small", [])
             self._urgent_items = classified.get("urgent", [])
             return self._distribute(classified.get("normal", []))
@@ -1351,7 +1353,7 @@ class QueuePlanDialog(QDialog):
                 if i in by_id and i not in used:
                     e = by_id[i]
                     # ย่อย/ด่วน ที่บันทึกไว้ในวันไหน อยู่วันนั้นต่อ (ติดป้ายให้) — ไม่ดึงออกจากคิว
-                    tier = expense_tiers.get_tier(i, _baht(e), _vendor(e))
+                    tier = expense_tiers.get_tier(i, _amount(e), _vendor(e))
                     if tier == expense_tiers.TIER_URGENT:
                         e["_tier_tag"] = "รายการด่วน"
                     elif tier == expense_tiers.TIER_SMALL:
@@ -1361,7 +1363,7 @@ class QueuePlanDialog(QDialog):
             days.append(grp)
         # รายการใหม่ที่ไม่อยู่ใน saved plan → แยก tier แล้วจัดต่อท้าย
         leftover = [e for e in candidates if _exp_id(e) not in saved_ids]
-        classified = expense_tiers.classify_expenses(leftover, amount_fn=_baht, vendor_fn=_vendor)
+        classified = expense_tiers.classify_expenses(leftover, amount_fn=_amount, vendor_fn=_vendor)
         self._small_items = classified.get("small", [])
         self._urgent_items = classified.get("urgent", [])
         new_normal = classified.get("normal", [])
@@ -1393,7 +1395,7 @@ class QueuePlanDialog(QDialog):
             else:
                 return (2, "9999-12-31")
 
-        classified = expense_tiers.classify_expenses(candidates, amount_fn=_baht, vendor_fn=_vendor)
+        classified = expense_tiers.classify_expenses(candidates, amount_fn=_amount, vendor_fn=_vendor)
 
         normal = sorted(classified.get("normal", []), key=priority)
         # เก็บ small/urgent (ถ้ายังไม่มี)
@@ -1410,7 +1412,7 @@ class QueuePlanDialog(QDialog):
         while remaining:
             day, total, rest = [], 0.0, []
             for e in remaining:
-                amt = _baht(e)
+                amt = _amount(e)
                 if self._limit > 0 and day and (total + amt) > self._limit:
                     rest.append(e)
                     continue
@@ -1528,7 +1530,7 @@ class QueuePlanDialog(QDialog):
                     brand = _brand_name(e, self._assignments) or "—"
                     due = fmt_date(_due(e)) if _due(e) else "—"
                     eid = _exp_id(e)
-                    amt = _baht(e)
+                    amt = _amount(e)
                     _tag = e.get("_tier_tag", "")
                     badge_prefix = ""
                     if _tag == "รายการย่อย":
@@ -1593,8 +1595,8 @@ class QueuePlanDialog(QDialog):
             parts.append(f"ย่อย {n_small}")
         if n_urgent:
             parts.append(f"ด่วน {n_urgent}")
-        breakdown = doc_currency.split_html([e for g in self._days for e in g], _amount)
-        self.lbl_total.setText(" | ".join(parts) + breakdown)
+        breakdown = doc_currency.split([e for g in self._days for e in g], _amount)
+        self.lbl_total.setText(" | ".join(parts) + (f"\n{breakdown}" if breakdown else ""))
         # อัปเดตปุ่มดูย่อย/ด่วน
         if hasattr(self, "btn_view_small"):
             s_total = sum(_baht(e) for e in self._small_items)
@@ -1779,7 +1781,7 @@ class QueuePlanDialog(QDialog):
         else:
             self._small_items = [x for x in self._small_items if _exp_id(x) != eid]
             self._urgent_items = [x for x in self._urgent_items if _exp_id(x) != eid]
-            tier = expense_tiers.get_tier(eid, _baht(e), _vendor(e))
+            tier = expense_tiers.get_tier(eid, _amount(e), _vendor(e))
             if tier == expense_tiers.TIER_URGENT:
                 e["_tier_tag"] = "รายการด่วน"
             elif tier == expense_tiers.TIER_SMALL:
@@ -2244,7 +2246,7 @@ class QueuePlanDialog(QDialog):
             doc = _doc_no(e)
             brand = _brand_name(e, self._assignments) or "—"
             due = fmt_date(_due(e)) if _due(e) else "—"
-            amt = _baht(e)
+            amt = _amount(e)
             it = QTreeWidgetItem([vendor, doc, brand, due, _money(e)])
             it.setTextAlignment(4, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             it.setToolTip(0, "ดับเบิลคลิกเพื่อย้ายเข้าตารางจัดคิว")
@@ -2339,7 +2341,7 @@ class QueuePlanDialog(QDialog):
                 doc = _doc_no(e)
                 brand = _brand_name(e, self._assignments) or "—"
                 due = fmt_date(_due(e)) if _due(e) else "—"
-                amt = _baht(e)
+                amt = _amount(e)
                 in_queue = e.get("_tier_tag") == "รายการด่วน"
                 status = "อยู่ในคิว" if in_queue else "รอจัด"
                 it = QTreeWidgetItem([vendor, doc, brand, due, _money(e), status])
@@ -2365,7 +2367,7 @@ class QueuePlanDialog(QDialog):
                 for e in grp:
                     if e.get("_tier_tag"):
                         continue
-                    if _baht(e) <= expense_tiers.URGENT_THRESHOLD and _amount(e) > 0:
+                    if _amount(e) <= expense_tiers.URGENT_THRESHOLD and _amount(e) > 0:
                         pool.append(e)
             if not pool:
                 QMessageBox.information(dlg, "ไม่มีรายการ",
@@ -2394,7 +2396,7 @@ class QueuePlanDialog(QDialog):
                 vendor = _vendor(e) or "—"
                 doc = _doc_no(e)
                 due = fmt_date(_due(e)) if _due(e) else "—"
-                amt = _baht(e)
+                amt = _amount(e)
                 it = QTreeWidgetItem(["", vendor, doc, due, _money(e)])
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 it.setCheckState(0, Qt.CheckState.Unchecked)
@@ -2502,16 +2504,15 @@ class QueuePlanDialog(QDialog):
         """บันทึกการจัดเรียงคิว + log ประวัติ (เงียบ ไม่มี popup) — คืนจำนวนรายการ"""
         dates = self._day_dates()
         items = []
-        refresh_rate_locks()
-        _ensure_currency([e for grp in self._days for e in grp])
+        _read_currency([e for grp in self._days for e in grp], self)
         for di, (grp, d) in enumerate(zip(self._days, dates), 1):
             for e in grp:
                 item = {"doc": _doc_no(e), "vendor": _vendor(e),
                         "amount": _amount(e), "brand": _brand_name(e, self._assignments),
                         "day": di, "date": d.isoformat()}
-                fx = doc_currency.snapshot(e)      # ล็อกเรต ณ ตอนจัดคิว
-                if fx:
-                    item["fx"] = fx
+                code = doc_currency.cached(e)      # เก็บสกุลเงินไว้กับประวัติ
+                if code:
+                    item["cur"] = code
                 items.append(item)
         n_days = len([g for g in self._days if g])
         detail = f"บันทึกคิว {n_days} วัน {len(items)} รายการ"
@@ -2531,7 +2532,6 @@ class QueuePlanDialog(QDialog):
         self._saved_at = now_iso
         activity_log.log_queue(detail, items=items)
         activity_log.log("บันทึกคิว", f"{n_days} วัน {len(items)} รายการ")
-        refresh_rate_locks()
         self._baseline = self._signature()
         return len(items)
 
@@ -2821,8 +2821,8 @@ class QueueHistoryDialog(QDialog):
                      "documentSerial": doc, "id": doc or f"hist{dno}_{len(groups[dno])}",
                      "_brand_name": it.get("brand", ""),
                      "dueDate": "", "_history_only": True}
-            if it.get("fx"):
-                e = dict(e, _fx=it["fx"])
+            if it.get("cur"):
+                e = dict(e, _cur=it["cur"])
             groups[dno].append(e)
             if it.get("date"):
                 gdate[dno] = str(it["date"])[:10]
@@ -2877,8 +2877,8 @@ class QueueHistoryDialog(QDialog):
                 for k in ("recordId", "documentId", "_co_id", "_co_secret", "_doctype", "statusString"):
                     if src.get(k) is not None:
                         e[k] = src[k]          # ประวัติเก่าที่ไม่มีเรต: ใช้หาสกุลเงินของใบ
-                if it.get("fx"):
-                    e["_fx"] = it["fx"]
+                if it.get("cur"):
+                    e["_cur"] = it["cur"]
                 exps.append(e)
             days.append({"date": dt, "items": exps})
         return days
@@ -2929,6 +2929,7 @@ class QueueHistoryDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
                 ) != QMessageBox.StandardButton.Yes:
             return
+        _read_currency([e for d in days for e in d["items"]], self)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             html = build_bank_html_multiday(days, cfg)
@@ -3610,6 +3611,7 @@ class AttachDialog(QDialog):
         csec = self.exp.get("_co_secret") or cfg.get("flowaccount_secret_key", "")
         dt = self.exp.get("_doctype", "expense")
         did = self.exp.get("recordId") or self.exp.get("documentId")
+        _read_currency([e for d in days for e in d["items"]], self)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             from flowaccount import upload_attachment
@@ -4505,7 +4507,8 @@ class QueueTab(QWidget):
     def _selected_breakdown(self) -> str:
         picked = [e for e in self._expenses if _exp_id(e) in self._selected
                   and not paid_pending.is_pending(_exp_id(e))]
-        return doc_currency.split_html(picked, _amount)
+        breakdown = doc_currency.split(picked, _amount)
+        return f"\n{breakdown}" if breakdown else ""
 
     def _update_limit_panel(self):
         """recompute + update UI ของ panel"""
@@ -4585,7 +4588,6 @@ class QueueTab(QWidget):
         for e in self._expenses:
             e["_doctype"] = "expense"
         self._cur_tried = set()      # รีเฟรช → ลองอ่านใบที่เคยพลาดอีกรอบ
-        refresh_rate_locks()
         # รีเฟรช → ให้ใบรับสินค้าโหลดใหม่เมื่อเลือกดูครั้งหน้า
         self._po_loaded = self._gr_loaded = False
         self._po_items = []; self._gr_items = []
@@ -4722,7 +4724,7 @@ class QueueTab(QWidget):
         if col == 5:   # วันที่จ่าย
             return (_payment_date(e) or "")[:10] or "9999"
         if col == 6:   # ยอดเงิน — ตัวเลข
-            return _baht(e)
+            return _amount(e)
         if col == 7:   # สถานะ
             return self._status_category(e)
         if col == 9:   # เลขที่วางบิล
@@ -4903,11 +4905,11 @@ class QueueTab(QWidget):
             note = "  |  ⏳ กำลังอ่านสกุลเงิน"
         elif unknown:
             note = f"  |  ⚠ {unknown} ใบยังไม่รู้สกุลเงิน"
-        breakdown = doc_currency.split_html(self._filtered, _amount)
+        breakdown = doc_currency.split(self._filtered, _amount)
         self.lbl_summary.setText(
             f"ทั้งหมด {total} รายการ  |  รวมยอด {fmt_amount(total_amt)} บาท"
             f"  |  แสดง {len(page_items)} รายการ" + note
-            + breakdown)
+            + (f"\nแยกสกุลเงิน: {breakdown}" if breakdown else ""))
         self.lbl_page.setText(f"หน้า {self._page}/{pages}")
         self.btn_prev.setEnabled(self._page > 1)
         self.btn_next.setEnabled(self._page < pages)
@@ -4926,12 +4928,11 @@ class QueueTab(QWidget):
                 if _exp_id(e) not in self._cur_tried
                 and (doc_currency.is_foreign(e) or not (_payment_date(e) or "paid" in _status(e)))
                 and doc_currency.unread(e)]
-        old_rates = fx_rates.stale()
-        if not pool and not old_rates:
+        if not pool:
             return
         pool.sort(key=lambda e: not doc_currency.is_foreign(e))    # ต่างประเทศก่อน
         self._cur_tried.update(_exp_id(e) for e in pool)
-        self._cur_reader = CurrencyReader(pool, self, old_rates)
+        self._cur_reader = CurrencyReader(pool, self)
         self._cur_reader.progress.connect(self._on_currency_progress)
         self._cur_reader.start()
 
@@ -5002,7 +5003,7 @@ class QueueTab(QWidget):
             self.table.insertRow(row)
             eid = _exp_id(exp)
             due = _due(exp)[:10] if _due(exp) else ""
-            amt = _baht(exp)
+            amt = _amount(exp)
             total += amt
             st  = _status(exp)
 
@@ -5075,25 +5076,7 @@ class QueueTab(QWidget):
                 amt_item.setToolTip("ด่วน — จ่ายใน 2 วันทำการ (วงเงิน ≤20,000/วัน)")
             elif tier == expense_tiers.TIER_SMALL:
                 amt_item.setToolTip("ยอดย่อย ≤10,000 — จ่ายใน 7 วันทำการ")
-            if doc_currency.suffix(exp):
-                amt_item.setToolTip(f"≈ {fmt_amount(amt)} บาท ตามเรตในใบ" if amt != _amount(exp)
-                                    else "ยังไม่รู้สกุลเงิน/เรต — ตรวจที่ใบก่อนโอน")
             self.table.setItem(row, 6, amt_item)
-            rate_line = doc_currency.rate_text(exp)
-            if rate_line:
-                code = doc_currency.cached(exp)[0]
-                used = doc_currency.rate_of(exp, code, doc_currency.cached(exp)[1])
-                kind = "จัดคิว" if "จัดคิว" in rate_line else ("วันนี้" if "วันนี้" in rate_line else "ในใบ")
-                lbl = QLabel(f"{amt_item.text()}<br><span style='font-size:9px;color:#64748b'>"
-                             f"({used:,.4f} {kind})</span>")
-                lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                lbl.setStyleSheet("background:transparent;padding-right:4px;font-size:12px;")
-                lbl.setToolTip(f"{rate_line}\n≈ {fmt_amount(amt)} บาท")
-                amt_item.setText("")
-                self.table.setCellWidget(row, 6, lbl)
-                self.table.setRowHeight(row, max(self.table.rowHeight(row), 40))
-            else:
-                self.table.removeCellWidget(row, 6)
 
             # status — กดเปลี่ยนได้จากเซลล์ (dropdown). 'จ่ายแล้ว' บันทึกเข้า FlowAccount จริง
             if "paid" in st or pay:
@@ -5334,7 +5317,7 @@ class QueueTab(QWidget):
         if not candidates:
             QMessageBox.information(self, "ไม่มีรายการ", "ไม่มีรายการรอจ่าย")
             return
-        _ensure_currency(candidates)
+        _read_currency(candidates, self)
 
         # ── เลือกช่วงวันที่จะจัดคิว (กล่องวันที่ from-to) — หรือ 'จัดทั้งหมด' = แบบเดิม ──
         pdlg = QDialog(self)
@@ -5409,7 +5392,7 @@ class QueueTab(QWidget):
         queue_plan.clear_plan()
 
         # ── แยกปกติ (>10k) ออกจากย่อย/ด่วน ──
-        classified = expense_tiers.classify_expenses(candidates, amount_fn=_baht, vendor_fn=_vendor)
+        classified = expense_tiers.classify_expenses(candidates, amount_fn=_amount, vendor_fn=_vendor)
         normal_items = classified[expense_tiers.TIER_NORMAL]
         n_small = len(classified[expense_tiers.TIER_SMALL])
         n_urgent = len(classified[expense_tiers.TIER_URGENT])
@@ -5481,9 +5464,8 @@ class QueueTab(QWidget):
             f"จัดคิว {n} วัน {len(picked)} รายการ • {fmt_amount(total)} บาท",
             items=[dict({"doc": _doc_no(e), "vendor": _vendor(e), "amount": _amount(e),
                          "brand": _brand_name(e)},
-                        **({"fx": fx} if (fx := doc_currency.snapshot(e, fresh=True)) else {}))
+                        **({"cur": c} if (c := doc_currency.cached(e)) else {}))
                    for e in picked])
-        refresh_rate_locks()
         self._apply_filter()
 
     def _open_queue_plan(self):
@@ -5499,7 +5481,7 @@ class QueueTab(QWidget):
         if not candidates:
             QMessageBox.information(self, "ไม่มีรายการ", "ไม่มีรายการรอจ่าย")
             return
-        _ensure_currency(candidates)
+        _read_currency(candidates, self)
         assignments = load_brands()
         dlg = QueuePlanDialog(candidates, self._daily_limit, assignments, self)
         result = dlg.exec()
@@ -5970,7 +5952,7 @@ class QueueTab(QWidget):
                 for i in day_ids:
                     if i in by_id and i not in used:
                         e = by_id[i]
-                        amt = _baht(e)
+                        amt = _amount(e)
                         tier = expense_tiers.get_tier(i, amt, _vendor(e))
                         if tier == expense_tiers.TIER_SMALL:
                             e["_tier_tag"] = "รายการย่อย"
@@ -5984,7 +5966,7 @@ class QueueTab(QWidget):
             # ย่อย/ด่วน ที่ยังไม่ได้ใส่วัน ไม่รวมใน Export
             rest = [e for e in pool if _exp_id(e) not in used]
             leftover = expense_tiers.classify_expenses(
-                rest, amount_fn=_baht, vendor_fn=_vendor).get("normal", [])
+                rest, amount_fn=_amount, vendor_fn=_vendor).get("normal", [])
             self._export_unplaced = len(rest) - len(leftover)
             for e in pool:
                 if _exp_id(e) not in used:
@@ -6278,12 +6260,8 @@ class QueueTab(QWidget):
             if len(report["problems"]) > 15:
                 msg += f"\n... และอีก {len(report['problems']) - 15} รายการ"
         import doc_currency
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            doc_currency.prefetch(day["items"])
-            foreign = [e for e in day["items"] if doc_currency.label(e) != doc_currency.THB]
-        finally:
-            QApplication.restoreOverrideCursor()
+        _read_currency(day["items"], self, everything=True)
+        foreign = [e for e in day["items"] if doc_currency.label(e) != doc_currency.THB]
         if foreign:                                    # KBank โอนเป็นบาท — ตัวเลขหยวน/ดอลลาร์จะกลายเป็นบาท
             msg += (f"\n\n🛑 ในไฟล์มี {len(foreign)} รายการที่ไม่ใช่บาทหรือยังไม่รู้สกุลเงิน "
                     "— ตัวเลขถูกใส่เป็นเงินบาท ลบ/แก้ในไฟล์ก่อนอัปโหลด:\n")

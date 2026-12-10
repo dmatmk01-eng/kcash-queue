@@ -1,12 +1,11 @@
 """
-สกุลเงินของเอกสารในไฟล์ Export
+สกุลเงินของเอกสาร (บอกว่าเป็นเงินอะไร — ไม่แปลงค่า ไม่ใช้เรต)
 
 ข้อมูลเอกสารจาก FlowAccount Open API ไม่ส่งช่องสกุลเงินมา แต่ PDF ของเอกสาร (คำสั่ง
 POST /{ประเภท}/{id}/export-pdf/base64 ของ Open API เอง) พิมพ์ไว้ เช่น
-'จำนวนเงินรวมทั้งสิ้น 120.00 CNY' และ 'อัตราแลกเปลี่ยน 1 CNY = 5.1504 บาท' → อ่านจากตรงนั้น
+'จำนวนเงินรวมทั้งสิ้น 120.00 CNY' → อ่านจากตรงนั้น
 
-อ่านแล้วจำไว้ในไฟล์ (ยอดเอกสารเปลี่ยน = อ่านใหม่) รอบต่อไปจึงเร็ว
-อ่านไม่สำเร็จ → '⚠ ตรวจสกุลเงิน' (ไม่เดา)
+อ่านใบละ ~1 วินาที จึงอ่านเฉพาะผู้ขายที่ชื่อดูเป็นต่างประเทศ แล้วจำไว้ในไฟล์ (ยอดเอกสารเปลี่ยน = อ่านใหม่)
 """
 import base64
 import io
@@ -15,9 +14,6 @@ import os
 import re
 import threading
 import time
-from datetime import date
-
-import fx_rates
 
 THB = "บาท"
 CNY = "หยวน (CNY)"
@@ -29,17 +25,18 @@ CACHE_FILE = "kcash_currency_cache.json"
 TIMEOUT = 40
 MIN_GAP = 0.6                 # FlowAccount ตอบ 429 ถ้าขอถี่ — เว้นระยะระหว่างคำขอ (วินาที)
 RETRY_WAITS = (5, 15, 30)     # โดน 429 แล้วรอเท่านี้ก่อนลองใหม่
+AUTH_TTL = 1800               # flowaccount จำ token ได้ทีละบริษัท — จำเองแยกบริษัท ไม่ขอซ้ำทุกชุด
 
 _lock = threading.Lock()
 _pace = threading.Lock()      # ตัวอ่านเบื้องหลังกับ Export ใช้จังหวะคำขอร่วมกัน
 _cache = None
 _failed: set = set()
-_queued: dict = {}            # (แบรนด์, เลขเอกสาร) → เรตที่ล็อกไว้ตอนจัดคิว
 _last_call = 0.0
+_auth: dict = {}              # (client_id, secret) → (headers, เวลาที่ขอ)
 
-# ใช้เฉพาะตอนอ่านจาก PDF ไม่ได้
 _FOREIGN_NAME = re.compile(
     r"จีน$|^จีน\b|china|qingdao|dongguan|foshan|shenzhen|guangzhou|jinan|shandong|zhejiang|shanghai|[一-鿿]", re.I)
+# ใช้เฉพาะตอนอ่านจาก PDF ไม่ได้
 _MARKS = (
     (CNY, re.compile(r"หยวน|(?<![a-z])(?:rmb|cny|yuan)(?![a-z])|[¥￥元]", re.I)),
     (USD, re.compile(r"ดอลล|(?<![a-z])usd(?![a-z])|us\$", re.I)),
@@ -51,28 +48,19 @@ def is_foreign(exp: dict) -> bool:
     return bool(_FOREIGN_NAME.search(name) or re.search(r"china", str(exp.get("contactAddress") or ""), re.I))
 
 
+def needs_read(exp: dict) -> bool:
+    """ต้องเปิด PDF ดูสกุลเงินไหม — ผู้ขายชื่อภาษาไทยถือเป็นบาท"""
+    name = re.sub(r"\([^)]*\)", "", exp.get("contactName") or exp.get("vendorName") or "")
+    return is_foreign(exp) or not re.search(r"[ก-๙]", name)
+
+
 def _from_words(exp: dict) -> str:
-    if not is_foreign(exp):
-        return THB
     parts = [exp.get(k) for k in ("_custom_remark", "remarks", "internalNotes", "projectName", "note")]
     for item in exp.get("items") or []:
         parts += [item.get("description"), item.get("nameLocal"), item.get("nameForeign")]
     text = " | ".join(str(p) for p in parts if p)
     found = [name for name, pattern in _MARKS if pattern.search(text)]
     return found[0] if len(found) == 1 else CHECK
-
-
-# ── เรตที่ล็อกตอนจัดคิว ──
-def set_locks(locks: dict) -> None:
-    global _queued
-    _queued = dict(locks)
-
-
-def locked(exp: dict):
-    """{'cur','rate','date','queued'} ของใบที่จัดคิวไปแล้ว หรือ None
-    exp['_fx'] (เปิดจากประวัติ) มาก่อนเรตล่าสุดของใบนั้นในประวัติ"""
-    fx = exp.get("_fx") or _queued.get((exp.get("_brand_name") or "", exp.get("documentSerial") or ""))
-    return fx if fx and fx.get("cur") else None
 
 
 # ── อ่านจาก PDF ──
@@ -84,16 +72,13 @@ def _total(exp: dict) -> float:
 
 
 def parse(text: str, total: float):
-    """(รหัสสกุลเงิน, เรตเป็นบาท) จากข้อความใน PDF — ดูหน่วยที่พิมพ์ติดกับยอดรวมของเอกสาร; ไม่พบ = None"""
+    """รหัสสกุลเงินจากข้อความใน PDF — ดูหน่วยที่พิมพ์ติดกับยอดรวมของเอกสาร; ไม่พบ = None"""
     units = set(re.findall(r"(?<![\d,.])" + re.escape(f"{total:,.2f}") + r"\s*(บาท|[A-Z]{3})(?![A-Za-z])", text))
-    codes = units - {"บาท", "THB"}
-    rates = {c: float(r.replace(",", "")) for c, r in re.findall(r"(?<!\d)1\s*([A-Z]{3})\s*=\s*([\d,]*\.?\d+)", text)}
-    for code in codes:
-        if code in rates or code in NAMES:
-            return code, rates.get(code)
-    if units & {"บาท", "THB"}:
-        return "THB", None
-    return None
+    rated = set(re.findall(r"(?<!\d)1\s*([A-Z]{3})\s*=", text))
+    for code in units - {"บาท", "THB"}:
+        if code in rated or code in NAMES:
+            return code
+    return "THB" if units & {"บาท", "THB"} else None
 
 
 def _doc(exp: dict):
@@ -168,13 +153,14 @@ def _fetch(seg: str, doc_id: str, headers: dict, total: float):
     return parse(text, total)
 
 
-def prefetch(items: list) -> int:
-    """อ่านสกุลเงินของเอกสารที่ยังไม่เคยอ่าน → คืนจำนวนที่อ่านไม่สำเร็จ"""
+def prefetch(items: list, everything: bool = False) -> int:
+    """อ่านสกุลเงินของเอกสารที่ยังไม่เคยอ่าน → คืนจำนวนที่อ่านไม่สำเร็จ
+    everything=True อ่านทุกใบ (ใช้ตอน Export KBank ซึ่งเป็นการจ่ายเงินจริง)"""
     import flowaccount as fa
     groups: dict = {}
     keys = set()
     for e in items:
-        d = None if locked(e) else _doc(e)
+        d = _doc(e) if not e.get("_cur") and (everything or needs_read(e)) else None
         if not d:
             continue
         seg, doc_id, creds = d
@@ -184,212 +170,99 @@ def prefetch(items: list) -> int:
             _failed.discard(key)
             continue
         groups.setdefault(creds, {})[key] = (seg, doc_id, _total(e))
-    for creds, todo in groups.items():              # ทีละบริษัท (token cache ใช้ร่วมกันตัวเดียว)
+    for creds, todo in groups.items():
         try:
-            headers = fa._headers_json(*creds)
+            headers, at = _auth.get(creds, (None, 0.0))
+            if not headers or time.time() - at > AUTH_TTL:
+                headers = fa._headers_json(*creds)
+                _auth[creds] = (headers, time.time())
         except Exception:
             _failed.update(todo)
             continue
         errors = 0
         for n, (key, (seg, doc_id, total)) in enumerate(todo.items(), 1):
-            found = None
+            if _hit(key, total):                    # อีกเธรดอ่านไปแล้ว
+                _failed.discard(key)
+                continue
+            code = None
             if errors < 3:                          # เน็ต/ระบบล่มติดกัน — ไม่รอจนครบทุกใบ
                 try:
-                    found = _fetch(seg, doc_id, headers, total)
+                    code = _fetch(seg, doc_id, headers, total)
                     errors = 0
                 except Exception:
                     errors += 1
-            if not found:
+                    _auth.pop(creds, None)
+            if not code:
                 _failed.add(key)
                 continue
             with _lock:
-                _load()[key] = {"cur": found[0], "rate": found[1], "total": total}
+                _load()[key] = {"cur": code, "total": total}
             _failed.discard(key)
             if n % 20 == 0:                         # ปิดโปรแกรมกลางทาง ที่อ่านแล้วไม่หาย
                 _save()
-
     if groups:
         _save()
-    with _lock:
-        codes = {(_load().get(k) or {}).get("cur") for k in keys}
-    fx_rates.refresh(codes)
     return len(keys & _failed)
 
 
-def info(exp: dict):
-    """(ข้อความสกุลเงิน, เรตเป็นบาทหรือ None)"""
-    fx = locked(exp)
-    if fx:
-        return NAMES.get(fx["cur"], fx["cur"]), fx.get("rate")
-    d = _doc(exp)
-    if not d:
-        return _from_words(exp), None
-    key = f"{d[2][0]}:{d[1]}"
-    x = _hit(key, _total(exp))
-    if x is None and key not in _failed:
-        prefetch([exp])
-        x = _hit(key, _total(exp))
-    if x:
-        return NAMES.get(x["cur"], x["cur"]), x.get("rate")
-    words = _from_words(exp)
-    return (words if words != THB else CHECK), None
-
-
-def label(exp: dict) -> str:
-    return info(exp)[0]
-
-
-# ── ใช้บนหน้าจอ: ดูเฉพาะที่อ่านไว้แล้ว ไม่ยิงเน็ต ──
+# ── ใช้แสดงผล: ดูเฉพาะที่อ่านไว้แล้ว ไม่ยิงเน็ต ──
 def cached(exp: dict):
-    """(รหัสสกุลเงินหรือ None ถ้ายังไม่ได้อ่าน, เรตเป็นบาท)"""
-    fx = locked(exp)
-    if fx:
-        return fx["cur"], fx.get("rate")
+    """รหัสสกุลเงิน ('THB'/'CNY'/...) หรือ None ถ้ายังไม่ได้อ่าน
+    exp['_cur'] = สกุลที่เก็บไว้ในประวัติคิว"""
+    if exp.get("_cur"):
+        return exp["_cur"]
     d = _doc(exp)
-    if not d:
-        return None, None
-    x = _hit(f"{d[2][0]}:{d[1]}", _total(exp))
-    return (x["cur"], x.get("rate")) if x else (None, None)
+    x = _hit(f"{d[2][0]}:{d[1]}", _total(exp)) if d else None
+    return x["cur"] if x else None
 
 
-def unread(exp: dict) -> bool:
-    d = None if locked(exp) else _doc(exp)
+def unread(exp: dict, everything: bool = False) -> bool:
+    if exp.get("_cur") or not (everything or needs_read(exp)):
+        return False
+    d = _doc(exp)
     return bool(d) and _hit(f"{d[2][0]}:{d[1]}", _total(exp)) is None
 
 
-def _is_paid(exp: dict) -> bool:
-    status = str(exp.get("statusString") or exp.get("paymentStatus") or exp.get("status") or "").lower()
-    pay = exp.get("payments")                       # ใบที่ยังไม่จ่ายก็มีก้อนนี้ได้ (ไม่มีวันที่จ่าย)
-    if isinstance(pay, list):
-        pay = pay[0] if pay else None
-    return ("paid" in status and "unpaid" not in status) or bool(isinstance(pay, dict) and pay.get("paymentDate"))
+def label(exp: dict) -> str:
+    code = cached(exp)
+    if code:
+        return NAMES.get(code, code)
+    if is_foreign(exp):
+        return _from_words(exp)
+    d = _doc(exp)
+    failed = bool(d) and f"{d[2][0]}:{d[1]}" in _failed
+    return CHECK if failed else THB
 
 
-def rate_of(exp: dict, code: str, doc_rate):
-    """เรตที่ใช้แปลง: ยังไม่จ่าย = เรตตลาดล่าสุด (ไม่มี → เรตในใบ), จ่ายแล้ว = เรตในใบ"""
-    fx = locked(exp)
-    if fx and fx["cur"] == code and fx.get("rate"):
-        return fx["rate"]
-    market, _date = fx_rates.get(code)
-    if _is_paid(exp):
-        return doc_rate or market
-    return market or doc_rate
-
-
-def baht(exp: dict, amount: float) -> float:
-    """ยอดเป็นบาท — ไม่รู้สกุลเงินหรือไม่มีเรต = ตัวเลขเดิม"""
-    code, doc_rate = cached(exp)
-    if not code or code == "THB":
-        return amount
-    rate = rate_of(exp, code, doc_rate)
-    return round(amount * rate, 2) if rate else amount
-
-
-def _day(iso: str) -> str:
-    return "/".join(reversed(str(iso or "")[:10].split("-")))
-
-
-def rate_text(exp: dict) -> str:
-    """เรตที่ใช้กับใบนี้ เช่น '1 CNY = 5.0761 บาท · เรตวันนี้ (ตลาด 09/12/2026)' — บาท/ไม่รู้ = ''"""
-    code, doc_rate = cached(exp)
-    if not code or code == "THB":
-        return ""
-    rate = rate_of(exp, code, doc_rate)
-    if not rate:
-        return ""
-    fx = locked(exp)
-    market, day = fx_rates.get(code)
-    if fx and fx.get("rate"):
-        source = f"เรตวันจัดคิว {_day(fx.get('queued'))}"
-    elif rate == market:
-        source = f"เรตวันนี้ (ตลาด {_day(day)})"
-    else:
-        source = "เรตในใบ"
-    return f"1 {code} = {rate:,.4f} บาท · {source}"
-
-
-def parts(items: list, amount_of):
-    """(ยอดบาทล้วน, [(สกุล, ยอดสกุลนั้น, ยอดบาท, [ข้อความเรต])])"""
-    thb, foreign = 0.0, {}
-    for e in items:
-        code, _rate = cached(e)
-        amount = amount_of(e)
-        if not code or code == "THB":
-            thb += amount
-            continue
-        own, converted, rates = foreign.get(code, (0.0, 0.0, []))
-        text = rate_text(e)
-        if text and text not in rates:
-            rates = rates + [text]
-        foreign[code] = (own + amount, converted + baht(e, amount), rates)
-    return thb, [(code, *values) for code, values in sorted(foreign.items())]
-
-
-def split(items: list, amount_of) -> str:
-    """ยอดแยกตามสกุลเงิน บรรทัดละสกุล มีเรตในวงเล็บข้างใต้ — '' = มีแต่บาท"""
-    thb, foreign = parts(items, amount_of)
-    if not foreign:
-        return ""
-    lines = [f"บาท {thb:,.2f}"] if thb else []
-    for code, own, converted, rates in foreign:
-        lines.append(f"{code} {own:,.2f} ≈ {converted:,.2f} บาท")
-        lines += [f"    ({text})" for text in rates]
-    return "\n".join(lines)
-
-
-def split_html(items: list, amount_of) -> str:
-    """แบบแสดงบนหน้าจอ: สกุลเรียงกันแนวนอน เรตตัวเล็กในวงเล็บอยู่ใต้ยอด — '' = มีแต่บาท"""
-    thb, foreign = parts(items, amount_of)
-    if not foreign:
-        return ""
-    cells = [f"<td style='padding-right:18px'>บาท {thb:,.2f}</td>"] if thb else []
-    for code, own, converted, rates in foreign:
-        small = "".join(f"<br><span style='font-size:10px;color:#64748b'>({t})</span>" for t in rates)
-        cells.append(f"<td style='padding-right:18px'>{code} {own:,.2f} ≈ {converted:,.2f} บาท{small}</td>")
-    return f"<table cellspacing='0'><tr>{''.join(cells)}</tr></table>"
-
-
-def snapshot(exp: dict, fresh: bool = False) -> dict:
-    """ข้อมูลสกุลเงินที่เก็บลงประวัติคิว — fresh=True ใช้เรต ณ ตอนนี้ ไม่สนที่เคยล็อกไว้"""
-    if fresh:
-        exp = {k: v for k, v in exp.items() if k != "_fx"}
-        key = (exp.get("_brand_name") or "", exp.get("documentSerial") or "")
-        old = _queued.pop(key, None)
-        try:
-            return snapshot(exp) or (old or {})
-        finally:
-            if old:
-                _queued[key] = old
-    fx = locked(exp)
-    if fx:
-        return dict(fx)
-    code, doc_rate = cached(exp)
-    if not code:
-        return {}
-    if code == "THB":
-        return {"cur": "THB"}
-    return {"cur": code, "rate": rate_of(exp, code, doc_rate), "date": fx_rates.get(code)[1],
-            "queued": date.today().isoformat()}
+def is_baht(exp: dict) -> bool:
+    return label(exp) == THB
 
 
 def suffix(exp: dict) -> str:
-    """ต่อท้ายตัวเลขบนหน้าจอ: '' = บาท, ' CNY', ' (?)' = ผู้ขายต่างประเทศที่ยังไม่รู้สกุลเงิน"""
-    code, _rate = cached(exp)
-    if code:
-        return "" if code == "THB" else f" {code}"
-    return " (?)" if is_foreign(exp) else ""
+    """ต่อท้ายตัวเลขบนหน้าจอ: '' = บาท, ' CNY', ' (?)' = ต่างประเทศที่ยังไม่รู้สกุลเงิน"""
+    name = label(exp)
+    if name == THB:
+        return ""
+    if name == CHECK:
+        return " (?)"
+    return " " + next((code for code, text in NAMES.items() if text == name), name)
+
+
+def split(items: list, amount_of) -> str:
+    """ยอดแยกตามสกุลเงิน เช่น 'บาท 100.00 | CNY 20.00' — '' = มีแต่บาท"""
+    totals: dict = {}
+    for e in items:
+        key = suffix(e).strip()
+        totals[key] = totals.get(key, 0.0) + amount_of(e)
+    if not set(totals) - {""}:
+        return ""
+    order = sorted(totals, key=lambda k: (k != "", k))
+    names = {"": "บาท", "(?)": "ยังไม่รู้สกุลเงิน"}
+    return " | ".join(f"{names.get(k, k)} {totals[k]:,.2f}" for k in order)
 
 
 def warning(items: list, amount_of) -> str:
-    """ข้อความท้ายไฟล์ Export เมื่อมีรายการที่ไม่ใช่บาท ('' = ไม่มี) — หลายบรรทัด"""
+    """บรรทัดท้ายไฟล์ Export เมื่อมีรายการที่ไม่ใช่บาท ('' = ไม่มี)"""
     prefetch(items)
-    lines = []
     breakdown = split(items, amount_of)
-    if breakdown:
-        total = sum(baht(e, amount_of(e)) for e in items)
-        lines += ["แยกตามสกุลเงิน", breakdown, f"รวมเป็นเงินบาท {total:,.2f}",
-                  "ยอดบาทเป็นค่าประมาณ เรตธนาคารตอนโอนจริงจะต่างเล็กน้อย"]
-    unknown = [e for e in items if label(e) == CHECK]
-    if unknown:
-        lines.append(f"⚠ {len(unknown)} รายการยังไม่รู้สกุลเงิน นับตัวเลขเป็นบาท — ตรวจก่อนโอน")
-    return "\n".join(lines)
+    return f"แยกตามสกุลเงิน: {breakdown} (ยอดรวมเงินบาทไม่รวมเงินต่างประเทศ)" if breakdown else ""
