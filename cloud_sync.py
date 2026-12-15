@@ -27,7 +27,7 @@ import requests
 from config import CONFIG_FILE, load_config
 
 TABLE = "kcash_sync"
-NAMESPACES = ("remarks", "rejected", "paid_pending", "queue_plan")
+NAMESPACES = ("remarks", "rejected", "paid_pending", "queue_plan", "credit_threshold", "credit_sheet")
 PLAN_MAX_AGE_DAYS = 3
 
 _qlock = threading.Lock()         # คิวส่งขึ้น cloud
@@ -169,6 +169,12 @@ def _local_get(ns: str) -> dict:
     if ns == "paid_pending":
         import paid_pending
         return paid_pending.load()
+    if ns == "credit_threshold":
+        import credit_limits
+        return credit_limits.load()
+    if ns == "credit_sheet":
+        import credit_limits
+        return credit_limits.load_sheet()
     if ns == "queue_plan":
         import queue_plan
         p = queue_plan.load_plan()
@@ -186,6 +192,12 @@ def _local_save(ns: str, d: dict):
     elif ns == "paid_pending":
         import paid_pending
         paid_pending._save(d)
+    elif ns == "credit_threshold":
+        import credit_limits
+        credit_limits._save(d)
+    elif ns == "credit_sheet":
+        import credit_limits
+        credit_limits._save_sheet(d)
     elif ns == "queue_plan":
         import queue_plan
         p = d.get("plan")

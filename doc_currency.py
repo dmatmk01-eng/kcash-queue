@@ -351,16 +351,24 @@ def split(items: list, amount_of) -> str:
     return "\n".join(lines)
 
 
-def split_html(items: list, amount_of) -> str:
-    """แบบแสดงบนหน้าจอ: สกุลเรียงกันแนวนอน เรตตัวเล็กในวงเล็บอยู่ใต้ยอด — '' = มีแต่บาท"""
+def split_html(items: list, amount_of, vertical: bool = False) -> str:
+    """แบบแสดงบนหน้าจอ: เรตตัวเล็กในวงเล็บอยู่ใต้ยอด — '' = มีแต่บาท
+    vertical=False สกุลเรียงแนวนอน / True เรียงลงมาทีละสกุล (ใช้ในแผงด้านขวา)"""
     thb, foreign = parts(items, amount_of)
     if not foreign:
         return ""
-    cells = [f"<td style='padding-right:18px'>บาท {thb:,.2f}</td>"] if thb else []
+    pad = "padding-bottom:8px" if vertical else "padding-right:18px"
+    cells = [f"<td style='{pad}'>บาท {thb:,.2f}</td>"] if thb else []
     for code, own, converted, rates in foreign:
         small = "".join(f"<br><span style='font-size:10px;color:#64748b'>({t})</span>" for t in rates)
-        cells.append(f"<td style='padding-right:18px'>{code} {own:,.2f} ≈ {converted:,.2f} บาท{small}</td>")
-    return f"<table cellspacing='0'><tr>{''.join(cells)}</tr></table>"
+        cells.append(f"<td style='{pad}'><b>{code}</b> {own:,.2f} ≈ {converted:,.2f} บาท{small}</td>")
+    body = "".join(f"<tr>{c}</tr>" for c in cells) if vertical else f"<tr>{''.join(cells)}</tr>"
+    return f"<table cellspacing='0'>{body}</table>"
+
+
+def foreign_count(items: list, amount_of) -> int:
+    """จำนวนสกุลเงินที่ไม่ใช่บาทในรายการ (ไว้ขึ้นเลขบนปุ่ม)"""
+    return len(parts(items, amount_of)[1])
 
 
 def snapshot(exp: dict, fresh: bool = False) -> dict:

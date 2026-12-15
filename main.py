@@ -45,6 +45,8 @@ from flowaccount import (FlowAccountError, get_all_expenses, mark_expense_paid,
                           get_all_purchases, get_share_link,
                           delete_expense, delete_document, set_purchase_order_status,
                           find_linked_po, PO_STATUS_APPROVED)
+import credit_limits
+import credit_ui
 import doc_currency
 import fx_rates
 from utils import (build_bank_csv, build_bank_excel, build_line_message,
@@ -223,6 +225,17 @@ def _read_currency(items: list, parent=None, everything: bool = False):
     box.close()
 
 
+class CreditSheetSync(QThread):
+    """ดึงวงเงินเครดิตจาก Google Sheet เบื้องหลัง (ทุกครั้งที่รีเฟรช ไม่ถี่กว่า 5 นาที)"""
+    done = pyqtSignal(dict)
+
+    def run(self):
+        try:
+            self.done.emit(credit_limits.sync_from_sheet())
+        except Exception as exc:
+            self.done.emit({"ran": True, "changed": False, "error": str(exc)})
+
+
 class CurrencyReader(QObject):
     """อ่านสกุลเงินเบื้องหลัง (daemon thread — ปิดโปรแกรมได้เลยไม่ต้องรอ)"""
     progress = pyqtSignal()
@@ -361,6 +374,15 @@ def _is_paid(e: dict) -> bool:
     ตรงกับที่คอลัมน์สถานะโชว์ (_status_category) ไม่ให้ใบที่จ่ายแล้วหลุดเข้าคิว"""
     st = _status(e)
     return ("paid" in st and "unpaid" not in st) or bool(_payment_date(e))
+
+
+def _credit_usage(expenses: list) -> list:
+    """ยอดค้างจ่ายของร้านค้าเครดิตแต่ละราย เทียบวงเงิน (นับเฉพาะใบ EXP ที่ยังไม่จ่าย/ไม่ถูกไม่อนุมัติ)"""
+    def skip(e):
+        eid = _exp_id(e)
+        return (e.get("_doctype") in ("po", "gr") or _amount(e) <= 0 or _is_paid(e)
+                or paid_pending.is_pending(eid) or rejected.is_rejected(eid))
+    return credit_limits.usage(expenses, _baht, skip)
 
 
 def _share_link(e: dict) -> str:
@@ -3885,6 +3907,7 @@ class QueueTab(QWidget):
         super().__init__()
         self._expenses: list = []
         self._selected: set  = set()
+        self._credit_rows = []
         self._matched: dict  = {}
         self._filtered: list = []
         self._page     = 1
@@ -4080,9 +4103,10 @@ class QueueTab(QWidget):
         toolbar.addStretch()
         btn_credit = QPushButton("🏪 ร้านค้าเครดิต")
         btn_credit.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_credit.setToolTip("จัดการรายชื่อร้านค้าเครดิต (ไม่นับเป็นรายการย่อย)")
+        btn_credit.setToolTip("วงเงินเครดิตซัพพลายเออร์ เทียบกับยอดค้างจ่ายใน FlowAccount")
         self._style_btn(btn_credit, "#7c3aed")
-        btn_credit.clicked.connect(lambda: CreditVendorDialog(self).exec())
+        btn_credit.clicked.connect(self._open_credit_dialog)
+        self.btn_credit = btn_credit
         toolbar.addWidget(btn_credit)
         toolbar.addWidget(self.lbl_fetched)
         toolbar.addWidget(self.btn_export_link)
@@ -4203,12 +4227,57 @@ class QueueTab(QWidget):
         self.table.cellDoubleClicked.connect(self._show_detail)   # ข้อ 3: ดับเบิลคลิกดูรายละเอียด
         self.table.cellClicked.connect(self._on_cell_click)       # คลิกเลขเอกสาร = copy
         self.table.itemChanged.connect(self._on_remark_changed)   # บันทึกหมายเหตุอัตโนมัติ
-        layout.addWidget(self.table)
+        # ── ตาราง + แผงยอดแยกสกุลเงิน (ด้านขวา กดแสดง/ซ่อนได้) ──
+        self.cur_panel = QFrame()
+        self.cur_panel.setObjectName("curPanel")
+        self.cur_panel.setFixedWidth(340)
+        self.cur_panel.setStyleSheet("QFrame#curPanel{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;}"
+                                     "QLabel{background:transparent;border:none;}")
+        _pl = QVBoxLayout(self.cur_panel)
+        _pl.setContentsMargins(10, 8, 10, 8)
+        _ph = QHBoxLayout()
+        _pt = QLabel("💱 ยอดแยกตามสกุลเงิน")
+        _pt.setStyleSheet("font-weight:800;font-size:13px;color:#0f172a;")
+        _ph.addWidget(_pt)
+        _ph.addStretch()
+        _pc = QPushButton("✕")
+        _pc.setFixedSize(24, 24)
+        _pc.setCursor(Qt.CursorShape.PointingHandCursor)
+        _pc.setToolTip("ซ่อนแผงนี้")
+        _pc.setStyleSheet("QPushButton{border:none;color:#64748b;font-weight:700;}QPushButton:hover{color:#dc2626;}")
+        _pc.clicked.connect(lambda: self.btn_cur.setChecked(False))
+        _ph.addWidget(_pc)
+        _pl.addLayout(_ph)
+        self.lbl_cur = QLabel("")
+        self.lbl_cur.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_cur.setWordWrap(True)
+        self.lbl_cur.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.lbl_cur.setStyleSheet("font-size:12px;color:#0f172a;")
+        _ps = QScrollArea()
+        _ps.setWidgetResizable(True)
+        _ps.setFrameShape(QFrame.Shape.NoFrame)
+        _ps.setStyleSheet("QScrollArea{background:transparent;border:none;}")
+        _ps.setWidget(self.lbl_cur)
+        _pl.addWidget(_ps, 1)
+        self.cur_panel.setVisible(False)
+        _body = QHBoxLayout()
+        _body.addWidget(self.table, 1)
+        _body.addWidget(self.cur_panel)
+        layout.addLayout(_body, 1)
 
         # ── Summary + Pagination ──
         bottom = QHBoxLayout()
         self.lbl_summary = QLabel("")
         self.lbl_summary.setStyleSheet(f"color:{C_MUTED}; font-size:11px; padding: 2px 0;")
+        self.btn_cur = QPushButton("💱 สกุลเงิน")
+        self.btn_cur.setCheckable(True)
+        self.btn_cur.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cur.setToolTip("แสดง/ซ่อนยอดแยกตามสกุลเงิน พร้อมเรต")
+        self.btn_cur.toggled.connect(self._toggle_cur_panel)
+        self.btn_cur.setStyleSheet(
+            "QPushButton{padding:4px 12px;border:1px solid #cbd5e1;border-radius:4px;background:white;font-size:12px;}"
+            "QPushButton:hover{background:#f1f5f9;}"
+            "QPushButton:checked{background:#dbeafe;border-color:#2563eb;color:#1d4ed8;font-weight:700;}")
 
         self.btn_prev = QPushButton("◀ ก่อนหน้า")
         self.btn_next = QPushButton("ถัดไป ▶")
@@ -4232,6 +4301,8 @@ class QueueTab(QWidget):
 
         bottom.addWidget(self.lbl_summary)
         bottom.addStretch()
+        bottom.addWidget(self.btn_cur)
+        bottom.addSpacing(10)
         bottom.addWidget(QLabel("แสดง/หน้า:"))
         bottom.addWidget(self.cmb_per_page)
         bottom.addSpacing(10)
@@ -4531,20 +4602,44 @@ class QueueTab(QWidget):
                    if _exp_id(e) in self._selected
                    and not paid_pending.is_pending(_exp_id(e)))
 
-    def _selected_breakdown(self) -> str:
+    def _toggle_cur_panel(self, checked):
+        self.cur_panel.setVisible(bool(checked))
+        self._refresh_currency_panel()
+
+    def _refresh_currency_panel(self):
+        """ยอดแยกสกุลเงินของที่แสดงในตาราง + ที่เลือก (แผงด้านขวา) และเลขบนปุ่ม"""
+        if not hasattr(self, "cur_panel"):
+            return
+        shown = list(getattr(self, "_filtered", []))
+        n = doc_currency.foreign_count(shown, _amount)
+        self.btn_cur.setText(f"💱 สกุลเงิน ({n})" if n else "💱 สกุลเงิน")
+        if not self.cur_panel.isVisible():
+            return
         picked = [e for e in self._expenses if _exp_id(e) in self._selected
                   and not paid_pending.is_pending(_exp_id(e))]
-        return doc_currency.split_html(picked, _amount)
+
+        def block(title, items, total):
+            html = doc_currency.split_html(items, _amount, vertical=True)
+            body = html or f"<div>มีแต่เงินบาท</div>"
+            return (f"<div style='font-weight:700;color:#334155;margin-top:4px'>{title} ({len(items)} รายการ)</div>"
+                    f"{body}<div style='font-weight:700'>รวมเป็นเงินบาท ≈ {fmt_amount(total)}</div><br>")
+
+        text = block("ที่แสดงในตาราง", shown, getattr(self, "_filtered_total", 0.0))
+        if picked:
+            text += block("ที่เลือก", picked, sum(_baht(e) for e in picked))
+        text += "<span style='font-size:10px;color:#64748b'>ยอดบาทเป็นค่าประมาณ เรตธนาคารตอนโอนจริงจะต่างเล็กน้อย</span>"
+        self.lbl_cur.setText(text)
 
     def _update_limit_panel(self):
         """recompute + update UI ของ panel"""
+        self._refresh_currency_panel()
         total = self._selected_total()
         n     = len(self._selected)
 
         if self._daily_limit <= 0:
             self.progress_limit.setValue(0)
             self.lbl_limit_info.setText(
-                f"เลือก {n} รายการ • {fmt_amount(total)} บาท   (♾️ ไม่จำกัด)" + self._selected_breakdown())
+                f"เลือก {n} รายการ • {fmt_amount(total)} บาท   (♾️ ไม่จำกัด)")
             self.lbl_limit_info.setStyleSheet(
                 "color:#475569; font-size:12px; font-weight:600; background:transparent;")
             self._set_progress_color(0)
@@ -4567,7 +4662,7 @@ class QueueTab(QWidget):
             color = "#15803d"; icon = "🟢"; tail = f" — เหลือ {fmt_amount(remain)} บาท"
 
         self.lbl_limit_info.setText(
-            f"เลือก {n} รายการ • {fmt_amount(total)} บาท   {icon} {int(pct)}%{tail}" + self._selected_breakdown())
+            f"เลือก {n} รายการ • {fmt_amount(total)} บาท   {icon} {int(pct)}%{tail}")
         self.lbl_limit_info.setStyleSheet(
             f"color:{color}; font-size:12px; font-weight:600; background:transparent;")
 
@@ -4615,6 +4710,7 @@ class QueueTab(QWidget):
             e["_doctype"] = "expense"
         self._cur_tried = set()      # รีเฟรช → ลองอ่านใบที่เคยพลาดอีกรอบ
         refresh_rate_locks()
+        self._start_credit_sheet_sync()
         # รีเฟรช → ให้ใบรับสินค้าโหลดใหม่เมื่อเลือกดูครั้งหน้า
         self._po_loaded = self._gr_loaded = False
         self._po_items = []; self._gr_items = []
@@ -4777,6 +4873,71 @@ class QueueTab(QWidget):
                             else Qt.SortOrder.DescendingOrder)
         self._apply_filter()
 
+    def _start_credit_sheet_sync(self):
+        w = getattr(self, "_credit_sync", None)
+        if w is not None and w.isRunning():
+            return
+        if not credit_limits.sheet_url():
+            return
+        self._credit_sync = CreditSheetSync(self)
+        self._credit_sync.done.connect(self._on_credit_sheet)
+        self._credit_sync.start()
+
+    def _on_credit_sheet(self, res: dict):
+        if res.get("error"):
+            self.status_message.emit(f"⚠ ดึงวงเงินจากชีตไม่ได้ — ใช้ค่าเดิม ({res['error']})")
+        elif res.get("changed"):
+            self.status_message.emit(
+                f"✅ อัปเดตวงเงินเครดิตจากชีต (เพิ่ม {res.get('added', 0)} • แก้ {res.get('updated', 0)} ร้าน)")
+        if res.get("changed"):
+            self._update_credit_badge()
+            self._render_page()
+
+    def _open_credit_dialog(self):
+        CreditVendorDialog(self, self._expenses, self._select_credit_docs).exec()
+        self._update_credit_badge()
+        self._render_page()
+
+    def _select_credit_docs(self, eids):
+        """เลือกใบของซัพที่ใกล้เต็มวงเงิน แล้วดันขึ้นบนสุดของตาราง (เผื่อฝ่ายผลิตขอด่วน)"""
+        self._selected |= set(eids)
+        self.btn_pin.setChecked(True)
+        self._apply_filter()
+        self._update_limit_panel()
+
+    def _update_credit_badge(self):
+        """คำนวณยอดค้างเทียบวงเงินใหม่ + ปรับป้ายที่ปุ่ม 🏪 ร้านค้าเครดิต"""
+        try:
+            self._credit_rows = _credit_usage(self._expenses)
+        except Exception:
+            self._credit_rows = []
+        credit_limits.set_latest(self._credit_rows)
+        bad = [r for r in self._credit_rows if r["status"] in ("warn", "over")]
+        btn = getattr(self, "btn_credit", None)
+        if btn is None:
+            return
+        over = sum(1 for r in bad if r["status"] == "over")
+        if bad:
+            btn.setText(f"🏪 ร้านค้าเครดิต ⚠ {len(bad)}")
+            btn.setToolTip(
+                "ซัพที่ค้างจ่ายใกล้ถึง/เกินวงเงินเครดิต (🟠 ใกล้เต็ม = ถึงเกณฑ์เตือน • 🔴 เกินวงเงิน):\n" + "\n".join(
+                    f"{'🔴' if r['status'] == 'over' else '🟠'} {r['name']}  {r['pct']:.0f}%  "
+                    f"(ค้าง {r['used']:,.0f} / วงเงิน {r['limit']:,.0f})"
+                    for r in sorted(bad, key=lambda r: -r["pct"])) + "\n\nคลิกเพื่อดูรายละเอียดและเลือกใบดันขึ้นบน")
+            self._style_btn(btn, "#dc2626" if over else "#ea580c")
+        else:
+            btn.setText("🏪 ร้านค้าเครดิต")
+            btn.setToolTip("วงเงินเครดิตซัพพลายเออร์ เทียบกับยอดค้างจ่ายใน FlowAccount")
+            self._style_btn(btn, "#7c3aed")
+
+    def _credit_cell(self, exp):
+        """(ไอคอน, คำอธิบาย) ของซัพในตาราง — ไม่ใช่ร้านค้าเครดิต = ('', '')"""
+        r = credit_limits.row_for(_vendor(exp) or "", self._credit_rows)
+        if r is None:
+            return "", ""
+        icon = {"over": "🔴 ", "warn": "🟠 "}.get(r["status"], "")
+        return icon, credit_limits.tip(r)
+
     def _toggle_pin(self, checked):
         """เปิด/ปิด การดันรายการที่เลือกขึ้นบนสุด"""
         self._pin_selected = bool(checked)
@@ -4909,6 +5070,7 @@ class QueueTab(QWidget):
 
         self._filtered = filtered
         self._page = 1
+        self._update_credit_badge()
         self._render_page()
 
     def _render_page(self):
@@ -4932,11 +5094,11 @@ class QueueTab(QWidget):
             note = "  |  ⏳ กำลังอ่านสกุลเงิน"
         elif unknown:
             note = f"  |  ⚠ {unknown} ใบยังไม่รู้สกุลเงิน"
-        breakdown = doc_currency.split_html(self._filtered, _amount)
+        self._filtered_total = total_amt
         self.lbl_summary.setText(
             f"ทั้งหมด {total} รายการ  |  รวมยอด {fmt_amount(total_amt)} บาท"
-            f"  |  แสดง {len(page_items)} รายการ" + note
-            + breakdown)
+            f"  |  แสดง {len(page_items)} รายการ" + note)
+        self._refresh_currency_panel()
         self.lbl_page.setText(f"หน้า {self._page}/{pages}")
         self.btn_prev.setEnabled(self._page > 1)
         self.btn_next.setEnabled(self._page < pages)
@@ -5069,7 +5231,11 @@ class QueueTab(QWidget):
             type_icon = {"po": "📄 ", "gr": "📦 "}.get(dt, "")
             prefix = ("✏️ " if is_manual(exp) else "") + type_icon
             self.table.setItem(row, 1, cell(prefix + _doc_no(exp)))
-            self.table.setItem(row, 2, cell(_vendor(exp) or "(ไม่ระบุ)"))
+            credit_icon, credit_tip = self._credit_cell(exp)
+            vitem = cell(credit_icon + (_vendor(exp) or "(ไม่ระบุ)"))
+            if credit_tip:
+                vitem.setToolTip(credit_tip)
+            self.table.setItem(row, 2, vitem)
 
             # brand → ขึ้นอัตโนมัติจากบริษัทต้นทาง (ไม่ต้องเลือกเอง)
             current_brand = _brand_name(exp, assignments)
@@ -5450,8 +5616,18 @@ class QueueTab(QWidget):
                 f"ดูได้ที่ ดูตารางคิว → ปุ่ม ย่อย/ด่วน)")
             return
 
+        # ซัพที่ค้างจ่ายใกล้ถึง/เกินวงเงินเครดิต → เตือน + ให้เลือกดันขึ้นก่อนได้
+        self._update_credit_badge()
+        boost = None
+        risky = credit_limits.risky([_vendor(e) for e in normal_items])
+        if risky:
+            if credit_ui.show_warning(
+                    self, risky, "ในรายการที่กำลังจะจัดคิว มีซัพที่ค้างจ่ายใกล้ถึง/เกินวงเงินเครดิต:",
+                    "ดันใบของซัพเหล่านี้ขึ้นคิวก่อน (วันแรกๆ) — ใช้เมื่อฝ่ายผลิตรอของด่วน"):
+                boost = lambda e: any(credit_limits.same_vendor(r["name"], _vendor(e)) for r in risky)
+
         # กระจายเฉพาะ normal (best-fit 150k/วัน)
-        all_days = [d for d in distribute_into_days(normal_items, self._daily_limit) if d["items"]]
+        all_days = [d for d in distribute_into_days(normal_items, self._daily_limit, boost=boost) if d["items"]]
         maxd = len(all_days)
 
         extra_info = ""
@@ -6892,7 +7068,14 @@ class POTab(QWidget):
             QMessageBox.information(self, "ไม่มีรายการ",
                 "ไม่มีใบสั่งซื้อให้จัดคิว — กด 🔄 รีเฟรช ก่อนครับ")
             return
-        all_days = [d for d in distribute_into_days(candidates, self._daily_limit()) if d["items"]]
+        boost = None
+        risky = credit_limits.risky([_vendor(p) for p in candidates])
+        if risky:
+            if credit_ui.show_warning(
+                    self, risky, "ในใบสั่งซื้อที่กำลังจะจัดคิว มีซัพที่ค้างจ่ายใกล้ถึง/เกินวงเงินเครดิต:",
+                    "ดันใบของซัพเหล่านี้ขึ้นคิวก่อน (วันแรกๆ) — ใช้เมื่อฝ่ายผลิตรอของด่วน"):
+                boost = lambda e: any(credit_limits.same_vendor(r["name"], _vendor(e)) for r in risky)
+        all_days = [d for d in distribute_into_days(candidates, self._daily_limit(), boost=boost) if d["items"]]
         maxd = len(all_days)
         n, ok = QInputDialog.getInt(self, "🤖 จัดคิวใบสั่งซื้อ",
             f"จัดได้ทั้งหมด {maxd} วัน\nต้องการจัดคิวกี่วัน?", min(3, maxd), 1, maxd)
@@ -10368,7 +10551,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "5.0"
+APP_VERSION = "5.1"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10500,6 +10683,20 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 """
 
 CHANGELOG = [
+    {
+        "version": "5.1",
+        "date": "15/12/2569",
+        "title": "วงเงินเครดิตซัพพลายเออร์ + แผงยอดแยกสกุลเงิน",
+        "items": [
+            "ปุ่ม 🏪 ร้านค้าเครดิต: เทียบวงเงินเครดิตของซัพแต่ละรายกับยอดค้างจ่ายใน FlowAccount (ใช้ไปเท่าไหร่ เหลือเท่าไหร่) สถานะ 🟢 ปกติ / 🟠 ใกล้เต็ม / 🔴 เกินวงเงิน",
+            "ตั้งเกณฑ์เตือน (%) แยกรายซัพได้ ไม่ตั้ง = 80% ซิงก์ทุกเครื่อง",
+            "ดึงวงเงินจาก Google Sheet อัตโนมัติทุกครั้งที่รีเฟรช (ตั้งลิงก์ครั้งเดียว) ชีตผิดปกติหรือเปิดไม่ได้จะไม่ทับของเดิม",
+            "ตารางคิว: ซัพที่ใกล้เต็ม/เกินมี 🟠/🔴 หน้าชื่อ ชี้เมาส์เพื่อดูรายละเอียด และมีปุ่มเลือกใบของซัพนั้นดันขึ้นบน",
+            "ป็อปอัพเตือนซัพใกล้เต็ม/เกินวงเงิน ตอนกดจัดคิวอัตโนมัติ (ติ๊กให้ดันซัพนั้นขึ้นคิวก่อนได้), จัดคิวใบสั่งซื้อ และสร้าง EXP ใน PO Match",
+            "ค่างวดผ่อนรายเดือน (ลีสซิ่ง/สินเชื่อ) ไม่นับเป็นวงเงินเครดิต",
+            "ยอดแยกสกุลเงินย้ายไปเป็นแผงด้านขวาของตาราง กดปุ่ม 💱 สกุลเงินที่แถบล่างเพื่อแสดง/ซ่อน",
+        ],
+    },
     {
         "version": "5.0",
         "date": "14/12/2569",
@@ -11032,18 +11229,30 @@ CHANGELOG = [
 
 class CreditVendorDialog(QDialog):
     """หน้าต่างจัดการรายชื่อร้านค้าเครดิต (ไม่นับเป็นรายการย่อย)"""
-    def __init__(self, parent=None):
+    COLS = ["ชื่อร้าน", "จำหน่ายสินค้า", "เครดิต Term", "วงเงินเงื่อนไข", "หมายเหตุ",
+            "เตือนที่ %", "ค้างจ่าย (FlowAccount)", "เหลือ", "ใช้ไป %", "สถานะ"]
+
+    def __init__(self, parent=None, expenses=None, on_select=None):
         super().__init__(parent)
+        self._expenses = list(expenses or [])
+        self._on_select = on_select
         self.setWindowTitle("จัดการร้านค้าเครดิต")
-        self.resize(900, 560)
+        self.resize(1380, 620)
         lay = QVBoxLayout(self)
 
-        head = QLabel("🏪 ร้านค้าเครดิต — ไม่นับเป็นรายการย่อย")
+        head = QLabel("🏪 ร้านค้าเครดิต — วงเงิน เทียบยอดค้างจ่ายใน FlowAccount")
         head.setStyleSheet("font-size:16px;font-weight:800;color:#0f172a;")
         lay.addWidget(head)
-        sub = QLabel("รายการย่อย (≤10,000 บาท) จากร้านค้าที่อยู่ในลิสต์นี้ จะถูกจัดเป็น 'ปกติ' แทน")
+        sub = QLabel(credit_limits.LEGEND_HTML)
+        sub.setTextFormat(Qt.TextFormat.RichText)
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color:#334155;font-size:12px;background:#f1f5f9;border:1px solid #e2e8f0;"
+                          "border-radius:6px;padding:8px 10px;")
+        self.lbl_auto = QLabel(credit_limits.sheet_status())
+        self.lbl_auto.setStyleSheet("color:#1d4ed8;font-size:12px;font-weight:600;")
         sub.setStyleSheet("color:#64748b;font-size:12px;margin-bottom:6px;")
         lay.addWidget(sub)
+        lay.addWidget(self.lbl_auto)
 
         # ปุ่ม เพิ่ม/ลบ
         btn_row = QHBoxLayout()
@@ -11063,14 +11272,33 @@ class CreditVendorDialog(QDialog):
             "QPushButton:hover{background:#fecaca;}")
         btn_del.clicked.connect(self._del_selected)
         btn_row.addWidget(btn_del)
+        btn_imp = QPushButton("📥 ตั้งค่า / นำเข้าจาก Google Sheet")
+        btn_imp.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_imp.setStyleSheet(
+            "QPushButton{padding:5px 14px;border:1px solid #2563eb;border-radius:5px;"
+            "background:#dbeafe;color:#1d4ed8;font-weight:700;font-size:12px;}"
+            "QPushButton:hover{background:#bfdbfe;}")
+        btn_imp.clicked.connect(self._import_sheet)
+        btn_row.addWidget(btn_imp)
+        if self._on_select:
+            btn_pick = QPushButton("📌 เลือกใบของซัพที่เลือก ดันขึ้นบน")
+            btn_pick.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_pick.setToolTip("เลือกใบค้างจ่ายทั้งหมดของซัพที่ติ๊กแถวไว้ แล้วดันขึ้นบนสุดของตารางคิว")
+            btn_pick.setStyleSheet(
+                "QPushButton{padding:5px 14px;border:1px solid #ea580c;border-radius:5px;"
+                "background:#ffedd5;color:#c2410c;font-weight:700;font-size:12px;}"
+                "QPushButton:hover{background:#fed7aa;}")
+            btn_pick.clicked.connect(self._pick_docs)
+            btn_row.addWidget(btn_pick)
         btn_row.addStretch()
         lay.addLayout(btn_row)
 
         # ตาราง
         self.table = QTableWidget()
-        self.table.setColumnCount(5)
-        self.table.setHorizontalHeaderLabels(["ชื่อร้าน", "จำหน่ายสินค้า",
-                                              "เครดิต Term", "วงเงินเงื่อนไข", "หมายเหตุ"])
+        self.table.setColumnCount(len(self.COLS))
+        self.table.setHorizontalHeaderLabels(self.COLS)
+        for _i, _t in credit_limits.HEADER_TIPS.items():
+            self.table.horizontalHeaderItem(_i).setToolTip(_t)
         self.table.horizontalHeader().setStyleSheet(
             "QHeaderView::section{background:#dcfce7;color:#15803d;font-weight:700;"
             "padding:6px;border:1px solid #cbd5e1;}")
@@ -11079,10 +11307,9 @@ class CreditVendorDialog(QDialog):
         self.table.setStyleSheet("QTableWidget{border:1px solid #e2e8f0;font-size:13px;}"
                                   "QTableWidget::item{padding:4px;}")
         from PyQt6.QtWidgets import QHeaderView
-        for i in range(5):
-            mode = QHeaderView.ResizeMode.Stretch if i == 0 else QHeaderView.ResizeMode.ResizeToContents
-            self.table.horizontalHeader().setSectionResizeMode(i, mode)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for i, w in enumerate((250, 170, 170, 100, 120, 75, 140, 95, 65, 115)):   # ลากปรับได้
+            self.table.setColumnWidth(i, w)
         lay.addWidget(self.table, 1)
 
         # sync จาก cloud แล้วโหลด
@@ -11111,19 +11338,95 @@ class CreditVendorDialog(QDialog):
         bot.addWidget(btn_close)
         lay.addLayout(bot)
 
+    _STATUS = {"over": ("🔴 เกินวงเงิน", "#fee2e2"), "warn": ("🟠 ใกล้เต็ม", "#ffedd5"),
+               "ok": ("🟢 ปกติ", "#dcfce7"), "none": ("— ไม่มีวงเงิน", None),
+               "inst": ("— ค่างวดรายเดือน", None)}
+
     def _populate(self):
+        usage = {r["name"]: r for r in _credit_usage(self._expenses)}
+        order = {"over": 0, "warn": 1, "ok": 2, "none": 3, "inst": 4}
+        self._data = sorted(self._data, key=lambda v: (order[usage[v["name"]]["status"]]
+                                                       if v.get("name") in usage else 4,
+                                                       -(usage.get(v.get("name"), {}).get("pct") or 0)))
+        self._rows = []
         self.table.setRowCount(len(self._data))
+        ro = Qt.ItemFlag.ItemIsEditable
         for r, v in enumerate(self._data):
+            u = usage.get(v.get("name"))
             self.table.setItem(r, 0, QTableWidgetItem(v.get("name", "")))
             self.table.setItem(r, 1, QTableWidgetItem(v.get("product", "")))
             self.table.setItem(r, 2, QTableWidgetItem(v.get("term", "")))
             self.table.setItem(r, 3, QTableWidgetItem(v.get("limit", "")))
             self.table.setItem(r, 4, QTableWidgetItem(v.get("note", "")))
+            th = credit_limits.load().get(v.get("name", ""))
+            self.table.setItem(r, 5, QTableWidgetItem("" if th is None else f"{th:g}"))
+            text, color = self._STATUS[u["status"]] if u else ("", None)
+            cells = [
+                f"{u['used']:,.2f} ({len(u['docs'])} ใบ)" if u else "",
+                f"{u['remaining']:,.2f}" if u and u["remaining"] is not None else "",
+                f"{u['pct']:.0f}%" if u and u["pct"] is not None else "",
+                text]
+            for i, t in enumerate(cells):
+                it = QTableWidgetItem(t)
+                it.setFlags(it.flags() & ~ro)
+                if i > 0 and i < 3:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
+                if color:
+                    it.setBackground(QBrush(QColor(color)))
+                self.table.setItem(r, 6 + i, it)
+
+    def _import_sheet(self):
+        url, ok = QInputDialog.getText(
+            self, "ดึงวงเงินจาก Google Sheet",
+            "วางลิงก์ตาราง 'เงื่อนไขเครดิตซัพพลายเออร์' (ต้องแชร์เป็น 'ใครมีลิงก์ก็ดูได้')\n\n"
+            "โปรแกรมจะจำลิงก์นี้ (ทุกเครื่อง) แล้วดึงวงเงินให้เองทุกครั้งที่รีเฟรช\n"
+            "• ร้านที่ชำระ 100% ไม่นำเข้า • วงเงิน/เงื่อนไขในชีตทับของเดิมที่ชื่อตรงกัน\n"
+            "• เว้นว่างแล้วกด OK = ปิดดึงอัตโนมัติ",
+            text=credit_limits.sheet_url())
+        if not ok:
+            return
+        if not url.strip():
+            credit_limits.set_sheet_url("")
+            self.lbl_auto.setText(credit_limits.sheet_status())
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            rows = credit_limits.parse_sheet(credit_limits.fetch_sheet(url.strip()))
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "นำเข้าไม่ได้", str(exc))
+            return
+        QApplication.restoreOverrideCursor()
+        current = self._collect()
+        vendors, added, updated, skipped = credit_limits.merge(rows, current)
+        if QMessageBox.question(
+                self, "ยืนยัน",
+                f"พบ {len(rows)} ร้านในตาราง\n• เพิ่มใหม่ {added} ร้าน\n• อัปเดตของเดิม {updated} ร้าน\n"
+                f"• ข้าม {skipped} ร้าน (ชำระ 100% ไม่มีเครดิต)\n\n"
+                f"บันทึกเลย และให้ดึงจากชีตนี้อัตโนมัติทุกครั้งที่รีเฟรช (ซิงก์ทุกเครื่อง) ไหม") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        credit_limits.set_sheet_url(url.strip())
+        expense_tiers.save_credit_vendors_with_cloud(vendors)
+        credit_limits.sync_from_sheet(force=True)       # จดสถานะ (จำนวนแถว/เวลา) ไว้ใช้กันชีตผิดปกติ
+        self._data = expense_tiers.load_credit_vendors()
+        self._populate()
+        self.lbl_auto.setText(credit_limits.sheet_status())
+
+    def _pick_docs(self):
+        names = {(self.table.item(i.row(), 0) or QTableWidgetItem("")).text().strip()
+                 for i in self.table.selectedIndexes()}
+        eids = [_exp_id(e) for r in _credit_usage(self._expenses) if r["name"] in names for e in r["docs"]]
+        if not eids:
+            QMessageBox.information(self, "ยังไม่ได้เลือก", "คลิกแถวของซัพที่ต้องการก่อน (มีใบค้างจ่ายอยู่)")
+            return
+        self._on_select(eids)
+        self.accept()
 
     def _add_row(self):
         r = self.table.rowCount()
         self.table.insertRow(r)
-        for c in range(5):
+        for c in range(len(self.COLS)):
             self.table.setItem(r, c, QTableWidgetItem(""))
         self.table.scrollToBottom()
         self.table.editItem(self.table.item(r, 0))
@@ -11135,19 +11438,28 @@ class CreditVendorDialog(QDialog):
         for r in rows:
             self.table.removeRow(r)
 
-    def _save(self):
+    def _collect(self) -> list:
         vendors = []
+        for r in range(self.table.rowCount()):
+            cell = lambda c: (self.table.item(r, c) or QTableWidgetItem("")).text().strip()
+            if not cell(0):
+                continue
+            vendors.append({"name": cell(0), "product": cell(1), "term": cell(2),
+                            "limit": cell(3), "note": cell(4)})
+        return vendors
+
+    def _save(self):
+        vendors = self._collect()
         for r in range(self.table.rowCount()):
             name = (self.table.item(r, 0) or QTableWidgetItem("")).text().strip()
             if not name:
                 continue
-            vendors.append({
-                "name": name,
-                "product": (self.table.item(r, 1) or QTableWidgetItem("")).text().strip(),
-                "term": (self.table.item(r, 2) or QTableWidgetItem("")).text().strip(),
-                "limit": (self.table.item(r, 3) or QTableWidgetItem("")).text().strip(),
-                "note": (self.table.item(r, 4) or QTableWidgetItem("")).text().strip(),
-            })
+            raw = (self.table.item(r, 5) or QTableWidgetItem("")).text().strip().replace("%", "")
+            try:
+                credit_limits.set_threshold(name, float(raw) if raw else None)
+            except ValueError:
+                QMessageBox.warning(self, "เกณฑ์เตือนไม่ถูกต้อง", f"'{raw}' ของ {name} ต้องเป็นตัวเลข 1–100")
+                return
         expense_tiers.save_credit_vendors_with_cloud(vendors)
         self._data = vendors
         QMessageBox.information(self, "✅ บันทึกแล้ว",

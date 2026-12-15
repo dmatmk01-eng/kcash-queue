@@ -208,15 +208,18 @@ def _next_business_day(d):
     return d
 
 
-def distribute_into_days(expenses: list, limit: float, start=None) -> list:
+def distribute_into_days(expenses: list, limit: float, start=None, boost=None) -> list:
     """
     กระจาย expense ลงแต่ละวันแบบ best-fit (เต็มวงเงิน/วัน, ข้ามเสาร์-อาทิตย์,
     เกินกำหนดก่อน) — คืน list ของ {'date': date, 'items': [exp]}
+    boost(e) = True → จัดขึ้นก่อน (เช่น ซัพที่ใกล้เต็มวงเงินเครดิต)
     """
     limit = float(limit or 0)
     today_iso = date.today().isoformat()
 
     def priority(e):
+        if boost and boost(e):
+            return (-2, _due_iso(e) or "9999-12-31")
         name = (_vendor_name(e) or "").replace(" ", "")
         if "พชร" in name and "รัชนาทสกุล" in name:
             return (-1, "")          # นายพชร รัชนาทสกุล → จัดคิวก่อนเสมอ

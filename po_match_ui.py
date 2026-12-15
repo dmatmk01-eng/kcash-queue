@@ -960,6 +960,11 @@ class PoMatchTab(QWidget):
                              f"{money(r['amount'])}  บิล {r.get('inv_no') or '-'}  หมวด: {acct}"
                              + ("  ⚠️ ตรวจก่อน" if r.get("status") == pm.CONFIRM else ""))
         n_new = sum(1 for _, a, _ in jobs if a == "create")
+        import credit_limits
+        import credit_ui
+        risky = credit_limits.risky([r["po"].get("contactName") or "" for r, a, _ in jobs if a == "create"])
+        if risky:       # ผู้ขายค้างจ่ายใกล้ถึง/เกินวงเงินเครดิต → เตือนก่อนสร้าง EXP (ไม่บล็อก)
+            credit_ui.show_warning(self, risky, "ผู้ขายของ PO ที่กำลังจะสร้าง EXP ค้างจ่ายใกล้ถึง/เกินวงเงินเครดิต:")
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("⚠️ ยืนยันทำรายการใน FlowAccount")
