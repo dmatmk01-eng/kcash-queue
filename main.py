@@ -10551,7 +10551,7 @@ class SensitiveManagerDialog(QDialog):
 
 # ──────────────────── Main Window ────────────────────
 
-APP_VERSION = "5.1"
+APP_VERSION = "5.2"
 
 # ──────────────────── Auto-Update (GitHub Releases) ────────────────────
 # repo ที่เก็บ release (เปลี่ยนได้ผ่าน kcash_config.json คีย์ "update_repo")
@@ -10683,6 +10683,17 @@ QToolTip { background-color: #2a2b2e; color: #e8eaed; border: 1px solid #5f6368;
 """
 
 CHANGELOG = [
+    {
+        "version": "5.2",
+        "date": "18/12/2569",
+        "title": "แก้ตัวอัปเดตให้ทนขึ้น + จับชื่อซัพสะกดคลาดเคลื่อน",
+        "items": [
+            "ตัวอัปเดต: ตรวจก่อนว่าโฟลเดอร์ติดตั้งเขียนไฟล์ได้ ถ้าไม่ได้จะบอกวิธีแก้ (Run as administrator) แทนที่จะปิดโปรแกรมแล้วเปิดมาเป็นเวอร์ชันเดิม",
+            "ตัวอัปเดต: รอปิดโปรแกรมไม่เกิน 30 วินาทีแล้วบังคับปิด, ก๊อปซ้ำนานขึ้น, ถ้าก๊อปไม่สำเร็จจะเปิดไฟล์ log ให้เห็นสาเหตุ",
+            "ข้อความก่อนอัปเดตเตือนชัดว่าห้ามปิดหน้าต่างดำและห้ามเปิดโปรแกรมเอง",
+            "วงเงินเครดิต: จับชื่อซัพที่สะกดคลาดเคลื่อนเล็กน้อยเป็นร้านเดียวกัน (เช่น ดี./ตี.) ยอดค้างจ่ายจึงไม่ตกหล่น",
+        ],
+    },
     {
         "version": "5.1",
         "date": "15/12/2569",
@@ -11989,16 +12000,23 @@ class MainWindow(QMainWindow):
             "title KCash Update - do not close\r\n"
             f'echo === KCash update start %date% %time% === > "{log}"\r\n'
             "echo Updating KCash Queue System... please wait (do not close this window)\r\n"
+            "set /a n=0\r\n"
             ":waitloop\r\n"
             f'tasklist /FI "IMAGENAME eq {exe_name}" 2>nul | find /I "{exe_name}" >nul\r\n'
             "if not errorlevel 1 (\r\n"
+            "  set /a n+=1\r\n"
+            # รอปิดโปรแกรมไม่เกิน ~30 วินาที ถ้ายังค้าง (เช่น เปิดซ้อนหลายหน้าต่าง) → บังคับปิด ไม่ให้รอไม่จบ
+            f'  if %n% GEQ 30 taskkill /F /IM "{exe_name}" >nul 2>&1\r\n'
             "  ping -n 2 127.0.0.1 >nul\r\n"
             "  goto waitloop\r\n"
             ")\r\n"
             "ping -n 3 127.0.0.1 >nul\r\n"          # เผื่อ handle ไฟล์ยังไม่ปลดล็อกทันที
             f'echo copying %date% %time% >> "{log}"\r\n'
-            f'robocopy "{new_dir}" "{app_dir}" /E /R:5 /W:1 /XF {keep} >> "{log}" 2>&1\r\n'
-            f'echo robocopy exit=%errorlevel% >> "{log}"\r\n'
+            f'robocopy "{new_dir}" "{app_dir}" /E /R:30 /W:2 /XF {keep} >> "{log}" 2>&1\r\n'
+            "set rc=%errorlevel%\r\n"
+            f'echo robocopy exit=%rc% >> "{log}"\r\n'
+            # robocopy exit >= 8 = ก๊อปไม่สำเร็จ → เปิดไฟล์ log ให้เห็นสาเหตุ (ส่งให้ผู้ดูแลได้)
+            f'if %rc% GEQ 8 (echo UPDATE FAILED - see robocopy output above >> "{log}" & start "" notepad "{log}")\r\n'
             f'start "" "{exe_full}"\r\n'
             f'echo relaunched %date% %time% >> "{log}"\r\n'
             f'rmdir /S /Q "{stage}" >nul 2>&1\r\n'
@@ -12012,9 +12030,25 @@ class MainWindow(QMainWindow):
             with open(bat, "w", encoding="utf-8") as f:
                 f.write(bat_src)
 
+        # ตรวจก่อนว่าโฟลเดอร์ติดตั้งเขียนไฟล์ได้ (เช่น Program Files ต้องใช้สิทธิ์แอดมิน)
+        # ไม่งั้นโปรแกรมจะปิด → ก๊อปทับไม่ได้ → เปิดมาเป็นเวอร์ชันเดิมโดยไม่รู้สาเหตุ
+        try:
+            _probe = os.path.join(app_dir, "_kcash_write_test.tmp")
+            with open(_probe, "w") as _f:
+                _f.write("x")
+            os.remove(_probe)
+        except Exception as exc:
+            QMessageBox.warning(self, "อัปเดตไม่สำเร็จ",
+                f"โปรแกรมไม่มีสิทธิ์เขียนไฟล์ในโฟลเดอร์ที่ติดตั้ง:\n{app_dir}\n\n"
+                "วิธีแก้: ปิดโปรแกรม คลิกขวาที่ไอคอน → «Run as administrator» แล้วกดอัปเดตอีกครั้ง "
+                "หรือย้ายโฟลเดอร์โปรแกรมไปไว้ที่ที่ไม่ใช่ Program Files (เช่น D:\\ หรือ Desktop)\n\n"
+                f"({exc})")
+            return
+
         QMessageBox.information(self, "พร้อมอัปเดต",
-            "โปรแกรมจะปิดตัวเองและอัปเดต จากนั้นจะเปิดขึ้นมาใหม่อัตโนมัติ\n"
-            "(ใช้เวลาสักครู่ — กรุณาอย่าปิดหน้าต่างดำที่เด้งขึ้นมา)")
+            "โปรแกรมจะปิดตัวเองและอัปเดต จากนั้นจะเปิดขึ้นมาใหม่อัตโนมัติ\n\n"
+            "⚠️ จะมีหน้าต่างสีดำเด้งขึ้นมา — ห้ามปิดหน้าต่างดำ และห้ามเปิดโปรแกรมเอง\n"
+            "รอประมาณ 1-2 นาที โปรแกรมจะเปิดขึ้นเองเมื่ออัปเดตเสร็จ")
         try:
             # CREATE_NEW_CONSOLE = 0x10 → มีหน้าต่าง console จริง ให้คำสั่งทำงานครบ
             subprocess.Popen(["cmd", "/c", bat], creationflags=0x00000010)

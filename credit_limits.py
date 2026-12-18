@@ -39,9 +39,19 @@ def norm(name: str) -> str:
     return _NOISE.sub("", s).lower()
 
 
+@lru_cache(maxsize=65536)
+def _close(na: str, nb: str) -> bool:
+    """ชื่อยาวพอและเหมือนกันเกือบทั้งหมด (พิมพ์ผิด 1-2 ตัว เช่น ดี./ตี.)"""
+    if len(na) < 8 or len(nb) < 8 or abs(len(na) - len(nb)) > 2:
+        return False
+    return difflib.SequenceMatcher(None, na, nb).ratio() >= 0.9
+
+
 def same_vendor(a: str, b: str) -> bool:
     na, nb = norm(a), norm(b)
-    return len(na) >= 3 and len(nb) >= 3 and (na in nb or nb in na)
+    if len(na) >= 3 and len(nb) >= 3 and (na in nb or nb in na):
+        return True
+    return _close(na, nb)
 
 
 def find(contact_name: str, vendors: list):
